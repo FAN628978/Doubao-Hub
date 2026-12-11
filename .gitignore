@@ -1,0 +1,12 @@
+__pycache__/
+.pytest_cache/
+.venv/
+state/
+acceptance/
+*.tgz
+agent/agent.json
+agent/*.sqlite3*
+agent/*.log
+agent/agent.lock
+hub.env.local
+hub.env

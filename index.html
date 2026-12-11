@@ -1,0 +1,179 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>豆包调度中心</title>
+  <link rel="stylesheet" href="./static/hub.css">
+  <script defer src="./static/vue.global.prod.js"></script>
+  <script type="module" src="./static/standalone.js"></script>
+</head>
+<body>
+  <div id="app" v-cloak>
+    <dashboard v-if="token" @logout="logout()"></dashboard>
+    <main v-else class="login">
+      <h1>豆包调度中心</h1>
+      <form @submit.prevent="login">
+        <label>管理员密钥<input type="password" v-model.trim="entered" autocomplete="current-password" required></label>
+        <button class="primary">登录</button>
+      </form>
+      <p role="alert" v-if="error">{{ error }}</p>
+    </main>
+  </div>
+  <script type="text/x-template" id="dashboard-view">
+<div class="hub-dashboard">
+<main v-if="!ready" class="login"><h1>{{err ? '调度中心暂不可用' : '正在连接调度中心…'}}</h1><p v-if="err" role="alert">{{err}}</p><button v-if="err" @click="refresh">重试</button></main>
+<div v-else class="shell"><aside><div class="brand">豆包调度中心</div><nav aria-label="调度中心分类"><button v-for="(n,i) in pages" :class="{active:page===n}" @click="go(n)"><i>{{icons[i]}}</i>{{n}}</button></nav><button class="logout" @click="$emit('logout')">退出登录</button></aside><main class="content"><header><div><small>调度工作台 / {{page}}</small><h1>{{page}}</h1></div><div class="sync"><span class="dot" :class="{bad:err}"></span>{{err?'同步异常':'已同步'}} · {{updated}} <button @click="refresh">刷新</button></div></header><div v-if="err" role="alert" class="alert">{{err}}</div>
+<template v-if="page===pages[0]"><div class="metrics"><article v-for="m in metrics"><small>{{m[0]}}</small><strong>{{m[1]}}</strong><span>{{m[2]}}</span></article></div>
+<section><div class="section-title"><h2>节点负载</h2><button @click="go(pages[4])">查看分配策略 →</button></div><div v-for="n in s.nodes" class="load"><div><b>{{nodeLabel(n.id)}}</b><small>{{nodeState(n)}}</small></div><meter :value="Math.max(n.busy,n.assigned)" :max="Math.max(1,n.capacity)"></meter><code>{{Math.max(n.busy,n.assigned)}} / {{n.capacity}}</code></div><p class="empty" v-if="!s.nodes.length">等待首台电脑注册</p></section>
+<section><div class="section-title"><h2>近期任务</h2><button @click="go(pages[3])">打开队列 →</button></div><div v-for="j in s.jobs.slice(0,6)" class="line"><div><b>{{j.title||j.id}}</b><small>{{j.id}} · {{nodeLabel(j.node||j.target_node)}}</small></div><span class="tag">{{label(j.status)}}</span></div><p v-if="!s.jobs.length" class="empty">尚无任务</p></section></template>
+<section v-if="page===pages[1] && s.node_requests?.length">
+  <div class="section-title"><h2>接入申请待审批</h2><span>{{s.node_requests.length}} 台</span></div>
+  <table><thead><tr><th>电脑</th><th>申请时间</th><th>操作</th></tr></thead>
+    <tbody><tr v-for="r in s.node_requests" :key="r.id">
+      <td><b>{{r.name}}</b><small>{{r.reapply ? '重新接入' : '首次接入'}}</small></td><td>{{fmt(r.requested)}}</td>
+      <td><div class="node-actions"><button class="primary" @click="reviewNode(r,'approve')">批准接入</button>
+        <button class="danger" @click="reviewNode(r,'reject')">拒绝</button></div></td>
+    </tr></tbody>
+  </table>
+</section>
+<section v-if="page===pages[1] || page===pages[4]">
+  <div class="section-title">
+    <h2>{{page===pages[4]?'按可用容量分配':'已登记电脑'}}</h2>
+    <span v-if="page===pages[1]"><button @click="openResource('/download/windows-agent.zip')">下载 Windows Agent</button> · <button @click="openResource('/deployment')">下载安装说明</button></span>
+    <span v-else>{{s.nodes.length}} 台</span>
+  </div>
+  <p v-if="page===pages[1]">首次启动 Agent 后，电脑会出现在接入申请中。核对名称并批准即可接入。</p>
+  <p v-if="page===pages[4]">优先级数值越大越先接单。同级电脑按负载占比和上次派发时间排序。</p>
+  <table>
+    <thead><tr><th>电脑</th><th>接单状态</th><th>本机负载</th><th>Hub 在途</th><th title="按北京时间的回传确认日期统计">H3 今日已回传视频总时长</th><th>调度优先级</th><th>最后心跳</th><th>操作</th></tr></thead>
+    <tbody><tr v-for="n in s.nodes" :key="n.id">
+      <td><b>{{nodeLabel(n.id)}}</b></td><td><span class="tag">{{nodeState(n)}}</span></td>
+      <td>{{n.busy}} / {{n.capacity}}</td><td>{{n.assigned}}</td>
+      <td><button @click="openNodeDurations(n.id)" :aria-label="'查看'+nodeLabel(n.id)+'的当日时长清单'">{{n.today_delivered_video_seconds == null ? '—' : n.today_delivered_video_seconds + ' 秒'}}</button></td>
+      <td><form v-if="editingNode===n.id" class="schedule-fields" @submit.prevent="savePriority(n)">
+        <label>优先级<input v-model.number="priority" type="number" min="0" max="100" required></label>
+        <button class="primary">保存</button><button type="button" @click="editingNode=''">取消</button>
+      </form><button v-else @click="editPriority(n)">优先级 {{n.priority}}</button></td>
+      <td>{{fmt(n.seen)}}</td>
+      <td><div class="node-actions">
+        <button v-if="page===pages[1]" @click="go(pages[2],n.id)">查看账号（{{n.accounts.length}}）</button>
+        <button @click="pause(n)">{{n.paused?'恢复接单':'暂停接单'}}</button>
+        <button v-if="page===pages[1]" class="danger" @click="deleteNode(n)">删除电脑</button>
+      </div></td>
+    </tr></tbody>
+  </table>
+  <p class="empty" v-if="!s.nodes.length">首次连接的电脑经管理员批准后会出现在这里</p>
+  <p v-if="nodeFeedback" role="status">{{nodeFeedback}}</p>
+</section>
+<section v-if="page===pages[8]">
+  <div class="section-title"><h2>H3 已回传视频</h2>
+    <button class="primary" :disabled="!durationDay" @click="exportDurations">导出当日 CSV</button></div>
+  <div class="account-filters">
+    <label>回传确认日期（北京时间）<input type="date" v-model="durationDay" @change="loadDurationPage()"></label>
+    <label>执行节点<select v-model="durationNode" @change="loadDurationPage()">
+      <option value="">全部节点</option><option v-for="n in s.nodes" :key="n.id" :value="n.id">{{nodeLabel(n.id)}}</option>
+    </select></label>
+  </div>
+  <template v-if="durationReport">
+    <p>共 {{durationReport.count}} 条视频，合计 {{durationReport.seconds}} 秒</p>
+    <table><thead><tr><th>回传确认时间（北京时间）</th><th>执行节点</th><th>任务名称 / 编号</th><th>视频时长</th></tr></thead>
+      <tbody><tr v-for="r in durationReport.rows" :key="r.id">
+        <td>{{confirmedTime(r.video_delivered_at)}}</td><td>{{r.node_name || r.node}}</td>
+        <td>{{r.title || '视频任务'}}<small>{{r.id}}</small></td><td>{{r.duration}} 秒</td>
+      </tr></tbody>
+    </table>
+    <p class="empty" v-if="!durationReport.count">所选日期和节点没有已确认回传的视频</p>
+    <footer v-if="durationReport.count>100"><button :disabled="!offset" @click="loadDurationPage(offset-100)">上一页</button>
+      <span>第 {{offset/100+1}} 页</span><button :disabled="offset+100>=durationReport.count" @click="loadDurationPage(offset+100)">下一页</button></footer>
+  </template>
+  <p class="empty" v-else-if="!err">{{durationDay?'正在读取时长清单…':'请选择日期'}}</p>
+</section>
+<section v-if="page===pages[2]">
+  <div class="section-title"><h2>账号档案</h2><span>{{accounts.length}} 个账号</span></div>
+  <div class="account-filters">
+    <label>电脑节点<select v-model="accountNode" aria-label="电脑节点">
+      <option value="">全部电脑</option>
+      <option v-for="n in s.nodes" :key="n.id" :value="n.id">{{nodeLabel(n.id)}}</option>
+    </select></label>
+    <label>账号范围<select v-model="duplicatesOnly">
+      <option :value="false">全部账号</option>
+      <option :value="true">仅重复账号</option>
+    </select></label>
+    <label>搜索<input v-model="filter" placeholder="搜索账号、豆包号或电脑" aria-label="搜索账号、豆包号或电脑"></label>
+  </div>
+  <table>
+    <thead><tr><th>账号</th><th>电脑</th><th>可用状态</th><th>今日剩余 / 上限</th></tr></thead>
+    <tbody><tr v-for="a in accounts" :key="a.nodeId+'/'+a.id">
+      <td><b>{{a.name}}</b><small>豆包号 {{a.doubao_id || '未上报'}}</small></td><td>{{a.node}}</td>
+      <td>{{a.paused?'暂停':a.remaining?'可用':'额度已用完'}}<small v-if="!a.online || !a.capacity">{{a.online?'管理工具离线':'节点离线'}} · 上次同步</small></td><td>{{a.remaining}} / {{a.limit}} 秒</td>
+    </tr></tbody>
+  </table>
+  <p class="empty" v-if="!accounts.length">暂无匹配账号</p>
+</section>
+<section v-if="page===pages[3]">
+  <div class="dispatch-control"><div><h2 id="auto-dispatch">自动派发</h2>
+    <small>{{s.auto_dispatch?'新任务按电脑优先级和可用容量派发。':'新任务在中央队列等待人工派发。'}}</small></div>
+    <button class="dispatch-switch" role="switch" aria-labelledby="auto-dispatch" :aria-checked="!!s.auto_dispatch" :disabled="working" @click="toggleDispatch">
+      <i aria-hidden="true"></i>{{s.auto_dispatch?'已开启':'已关闭'}}</button></div>
+</section>
+<section v-if="page===pages[3] || page===pages[6]">
+  <div class="section-title"><h2>{{page===pages[3]?'全部任务':'直传 MyH3'}}</h2><input v-model="filter" placeholder="筛选本页任务" aria-label="筛选本页任务" @input="selected=[]"></div>
+  <template v-if="page===pages[3]"><div class="batch-actions">
+    <label><input type="checkbox" :checked="waiting.length>0 && waiting.every(j=>selected.includes(j.id))"
+      @change="selected=$event.target.checked?waiting.map(j=>j.id):[]">全选本页待派发任务</label>
+    <button :disabled="!selected.length || working" @click="dispatchJobs(selected)">批量派发（{{selected.length}}）</button>
+  </div><p role="status" v-if="queueFeedback">{{queueFeedback}}</p></template>
+  <table><thead><tr><th v-if="page===pages[3]">选择</th><th>任务名称 / 编号</th><th>电脑</th><th>生成状态</th><th>回传</th><th>{{page===pages[6]?'重试时间':'提交时间'}}</th><th v-if="page===pages[3]">操作</th></tr></thead>
+    <tbody><tr v-for="j in jobs" :key="j.id">
+      <td v-if="page===pages[3]"><input v-if="j.phase==='waiting'" v-model="selected" type="checkbox" :value="j.id" :aria-label="'选择 '+j.id"></td>
+      <td><b>{{j.title||'视频任务'}}</b><small>{{j.id}} · {{j.duration}} 秒 <span v-if="j.pin_order && j.phase==='waiting'">· 已置顶</span></small><small v-if="j.snapshot.error_code">{{j.snapshot.error_code}} {{j.snapshot.error_message}}</small></td>
+      <td><select v-if="page===pages[3] && j.phase==='waiting'" :aria-label="'指定电脑 '+j.id" :value="j.target_node||''" :disabled="working" @change="setTarget(j,$event.target.value)">
+        <option value="">按优先级选电脑</option><option v-for="n in s.nodes" :key="n.id" :value="n.id">{{nodeLabel(n.id)}}（{{nodeState(n)}}）</option>
+      </select><span v-else>{{nodeLabel(j.node||j.target_node)}}</span></td>
+      <td><span class="tag">{{j.phase==='offered'?'已派发，待领取':label(j.status)}}</span></td>
+      <td>{{label(j.delivery||'waiting')}}<small v-if="j.snapshot.delivery_attempts">已尝试 {{j.snapshot.delivery_attempts}} 次</small></td>
+      <td>{{page===pages[6]?(j.snapshot.delivery_next_retry_at?new Date(j.snapshot.delivery_next_retry_at).toLocaleString():'—'):fmt(j.created)}}</td>
+      <td v-if="page===pages[3]"><div class="node-actions">
+        <template v-if="j.phase==='waiting'"><button :disabled="working" @click="pin(j)">置顶</button>
+          <button class="primary" :disabled="working" @click="dispatchJobs([j.id])">派发</button></template>
+        <button class="danger" v-if="j.phase!=='closed' && !['downloaded','failed'].includes(j.status)" :disabled="working" @click="cancelJob(j)">取消任务</button>
+      </div></td>
+    </tr></tbody>
+  </table>
+  <p class="empty" v-if="!jobs.length">暂无匹配任务</p><footer><button :disabled="!offset" @click="offset-=100;refresh()">上一页</button><span>第 {{offset/100+1}} 页</span><button :disabled="s.jobs.length<100" @click="offset+=100;refresh()">下一页</button></footer>
+</section>
+<section v-if="page===pages[5]"><div class="section-title"><h2>API 调用方密钥</h2><button @click="openResource('/docs')">下载 API 文档</button></div><form class="keyform" @submit.prevent="issueKey"><label>名称<input required maxlength="64" v-model.trim="keyName" placeholder="例如 MyH3"></label><button class="primary">签发密钥</button></form><div v-if="issued" class="secret"><b>请保存本次签发的密钥</b><input readonly :value="issued" @focus="$event.target.select()"><button @click="issued=''">已保存</button></div>
+  <p>密钥初始额度为 0 秒。任务提交成功后，按请求的视频时长扣减额度。</p>
+  <table><thead><tr><th>名称</th><th>可用秒数</th><th>提交任务</th><th>已用秒数</th><th>已退秒数</th><th>签发时间</th><th>操作</th></tr></thead>
+    <tbody><tr v-for="k in s.keys" :key="k.role+'-'+(k.account_id||k.name)">
+      <td>{{keyLabel(k)}}<small v-if="k.revoked">已撤销</small><small v-else-if="k.role==='agent'">旧版节点密钥</small></td>
+      <td>{{k.balance_seconds ?? '—'}}</td><td>{{k.calls ?? '—'}}</td><td>{{k.used_seconds ?? '—'}}</td><td>{{k.refunded_seconds ?? '—'}}</td>
+      <td>{{fmt(k.created)}}</td><td><div class="node-actions">
+        <button v-if="k.account_id" @click="openBilling(k.account_id)">{{k.revoked?'查看明细':'额度与明细'}}</button>
+        <button v-if="!k.revoked" @click="revoke(k)">撤销</button></div></td>
+    </tr></tbody>
+  </table>
+</section>
+<section v-if="page===pages[5] && billingReport">
+  <div class="section-title"><h2>{{billingReport.name}} · 用量明细</h2><span>可用 {{billingReport.balance_seconds}} 秒</span></div>
+  <form v-if="!billingReport.revoked" class="keyform" @submit.prevent="adjustCredit">
+    <label>调整秒数<input type="number" step="1" min="-1000000000" max="1000000000" required v-model.number="creditDelta" placeholder="正数充值，负数扣减"></label>
+    <label>备注<input maxlength="200" v-model="creditNote" placeholder="选填"></label>
+    <button class="primary" :disabled="creditBusy || !creditDelta">确认调整</button>
+  </form>
+  <p role="status" v-if="creditMessage">{{creditMessage}}</p>
+  <table><thead><tr><th>时间</th><th>类型</th><th>变动秒数</th><th>任务 / 备注</th></tr></thead>
+    <tbody><tr v-for="e in billingReport.entries" :key="e.kind+'-'+e.reference">
+      <td>{{fmt(e.time)}}</td><td>{{({charge:'建单扣费',refund:'本端取消退还',adjust:'管理员调整'})[e.kind]}}</td>
+      <td>{{e.delta>0?'+'+e.delta:e.delta}}</td><td>{{e.kind==='adjust'?(e.note||'—'):e.reference}}<small v-if="e.kind!=='adjust'">{{e.note}}</small></td>
+    </tr></tbody></table>
+  <p class="empty" v-if="!billingReport.entries.length">暂无额度变动</p>
+  <footer v-if="billingOffset || billingReport.has_more"><button :disabled="!billingOffset" @click="billingPage(billingOffset-50)">上一页</button>
+    <span>第 {{billingOffset/50+1}} 页</span><button :disabled="!billingReport.has_more" @click="billingPage(billingOffset+50)">下一页</button></footer>
+</section>
+<section v-if="page===pages[7]"><div class="section-title"><h2>最近 200 条事件</h2><input v-model="filter" placeholder="筛选运行日志" aria-label="筛选运行日志"></div><div class="line" v-for="e in logs"><div><b>{{e.displayMessage}}</b><small>{{e.category}} · {{e.displaySubject}}</small></div><time>{{fmt(e.t)}}</time></div><p class="empty" v-if="!logs.length">暂无匹配事件</p></section></main></div>
+</div>
+  </script>
+</body>
+</html>
