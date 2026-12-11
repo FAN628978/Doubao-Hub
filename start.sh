@@ -11,4 +11,9 @@ if [[ $# -gt 0 ]]; then
     exec python3 manage.py "$@"
 fi
 export PATH="$HOME/.local/bin:$PATH"
-exec uv run --frozen --no-dev python -m uvicorn hub:app --host "${HUB_HOST:-127.0.0.1}" --port "${HUB_PORT:-8771}" --no-proxy-headers --no-access-log
+listen_host="${HUB_HOST:-127.0.0.1}"
+# asyncio binds both IP families when passed an empty host.
+if [[ "$listen_host" == '*' ]]; then
+    listen_host=''
+fi
+exec uv run --frozen --no-dev python -m uvicorn hub:app --host "$listen_host" --port "${HUB_PORT:-8771}" --no-proxy-headers --no-access-log

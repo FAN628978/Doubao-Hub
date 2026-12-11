@@ -179,7 +179,7 @@ def public_base():
     if base:
         return base.rstrip("/")
     host = os.getenv("HUB_HOST", "127.0.0.1")
-    host = {"0.0.0.0": "127.0.0.1", "::": "::1"}.get(host, host)
+    host = {"*": "127.0.0.1", "0.0.0.0": "127.0.0.1", "::": "::1"}.get(host, host)
     authority = f"[{host}]" if ":" in host else host
     return f"http://{authority}:{os.getenv('HUB_PORT', '8771')}"
 
