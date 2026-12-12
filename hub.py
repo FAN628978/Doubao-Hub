@@ -22,6 +22,7 @@ from fastapi.security import APIKeyHeader
 from pydantic import BaseModel, Field
 from starlette.datastructures import Headers
 
+import task_queue
 import admin_media
 from task_inspection import sanitize
 import platform_admin
@@ -914,6 +915,22 @@ def csv_text(value):
     if value.startswith(("\t","\r","\n")) or value.lstrip().startswith(("=","+","-","@")):
         return "'" + value
     return value
+
+
+@app.get("/admin/task-queue", dependencies=[Depends(admin)])
+def task_queue_page(status: str = "", caller: str = "", node: str = "", q: str = Query("", max_length=256),
+                    page: int = Query(1, ge=1), page_size: int = Query(25, ge=1, le=100)):
+    with db(True) as c:
+        expire_offers(c)
+    with db() as c:
+        c.execute("BEGIN")
+        result = task_queue.listing(c, status, caller, node, q, page, page_size)
+        result["auto_dispatch"] = auto_dispatch(c)
+        result["nodes"] = [dict(r) for r in c.execute("""SELECT id,name,deleted,paused,capacity,accepting,
+                           seen>=? AS online FROM nodes WHERE instance!='' AND
+                           (deleted=0 OR id IN (SELECT COALESCE(node,target_node) FROM jobs))
+                           ORDER BY name,deleted,id""", (time.time()-TTL,))]
+        return result
 
 
 @app.get("/admin/state", dependencies=[Depends(admin)])

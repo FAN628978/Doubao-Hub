@@ -236,3 +236,10 @@ curl -fsS -X POST -H "Authorization: Bearer $HUB_ADMIN_KEY" \
   -H 'Content-Type: application/json' -d '{"purpose":"play"}' \
   "$HUB_URL/admin/platform/tasks/$id/playback-token"
 ```
+
+
+### 管理员任务队列
+
+`GET /admin/task-queue` 支持组合查询参数 `status`、`caller`、`node`、`q`、`page` 和 `page_size`。状态采用 Seedance 的六种任务状态，调用方和节点筛选值分别取自返回的 `callers[].id`、`nodes[].id`。关键词匹配任务 ID、提示词、标题或提交模型。响应包含全库状态计数 `counts`、筛选后总数 `total`、实际页码和当前页 `items`。每次最多返回 100 条摘要。节点实际上报的百分比位于 `snapshot.progress`。
+
+`GET /admin/platform/tasks/{id}/thumbnail` 使用管理员 Bearer 鉴权，返回从可读归档中提取的 JPEG。历史文件首次访问时生成并缓存缩略图。无可读归档返回 404，提帧失败返回 503。

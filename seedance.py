@@ -334,8 +334,8 @@ def create(body: Creation, owner: int = Depends(caller),
         insert_job(c, jid, "seedance-" + number, digest(task_id), fields, [])
         defaults = body.model_dump(exclude=body.model_fields_set | prompt_parameters.keys(), exclude_none=True)
         sources_record = {"defaults": defaults, "prompt_parameters": prompt_parameters}
-        c.execute("INSERT INTO generation_requests(job,request,requirements,parameter_sources) VALUES(?,?,?,?)",
-                  (jid, body.model_dump_json(exclude_unset=True), json.dumps(needs), json.dumps(sources_record)))
+        c.execute("INSERT INTO generation_requests(job,request,requirements,parameter_sources,reference_count) VALUES(?,?,?,?,?)",
+                  (jid, body.model_dump_json(exclude_unset=True), json.dumps(needs), json.dumps(sources_record),len(sources)))
         if sources:
             c.execute("UPDATE jobs SET phase='preparing' WHERE id=?", (jid,))
         billing.charge(c, owner, jid, needs["duration"], "Seedance")
@@ -552,6 +552,7 @@ def save_video(source, task_id, number, token):
             with db(True) as c:
                 c.execute("INSERT INTO pending_objects VALUES(?,?)", (key, int(time.time())))
             result_storage.put(tmp, key)
+            thumbnail = result_storage.thumbnail(tmp)
         elif backend != "local":
             raise HTTPException(503, "未知的视频存储配置")
         with db(True) as c:
@@ -564,6 +565,8 @@ def save_video(source, task_id, number, token):
                 tmp.replace(path)
             c.execute("INSERT INTO video_results VALUES(?,?,?,?,?,?)",
                       (task_id, backend, key, json.dumps(metadata), size, checksum.hexdigest()))
+            if backend == "s3" and thumbnail:
+                c.execute("INSERT OR REPLACE INTO video_thumbnails VALUES(?,?)", (task_id, thumbnail))
             c.execute("DELETE FROM pending_objects WHERE object_key=?", (key,))
             jid = "job_" + number
             transition(c, jid, "succeeded")
@@ -645,6 +648,7 @@ def maintain_tasks():
         else:
             video_path(row["id"]).unlink(missing_ok=True)
         with db(True) as c:
+            c.execute("DELETE FROM video_thumbnails WHERE task=?", (row["id"],))
             c.execute("UPDATE seedance_tasks SET media_removed=1 WHERE id=?", (row["id"],))
 
 

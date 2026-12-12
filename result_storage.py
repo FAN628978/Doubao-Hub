@@ -70,3 +70,16 @@ def probe(path):
     if min(width, height) in (480, 720, 1080):
         meta["resolution"] = f"{min(width, height)}p"
     return meta
+
+
+def thumbnail(path):
+    """Extract a small first-frame JPEG, leaving video archival independent of previews."""
+    try:
+        result = subprocess.run(["ffmpeg", "-nostdin", "-loglevel", "error", "-protocol_whitelist", "file",
+            "-threads", "1", "-f", "mov", "-enable_drefs", "0", "-i", str(path), "-an", "-map", "0:v:0",
+            "-frames:v", "1", "-vf", "scale=192:108:force_original_aspect_ratio=decrease",
+            "-threads", "1", "-f", "image2pipe", "-c:v", "mjpeg", "pipe:1"],
+            stdin=subprocess.DEVNULL, capture_output=True, timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return result.stdout if result.returncode == 0 and result.stdout.startswith(b"\xff\xd8") else None

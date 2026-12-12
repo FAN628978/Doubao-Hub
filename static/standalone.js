@@ -1,6 +1,6 @@
-import { dashboardOptions } from './hub.js'
+import { dashboardOptions } from './hub.js?v=queue2'
 
-import { taskDetail } from './task-detail.js'
+import { taskDetail } from './task-detail.js?v=queue2'
 
 const storageKey = 'doubao-hub-admin:' + location.pathname
 const session = Vue.reactive({
@@ -16,12 +16,12 @@ function logout(message = '') {
   session.error = message
 }
 
-async function fetchHub(path, method = 'GET', body, accept = 'application/json') {
+async function fetchHub(path, method = 'GET', body, accept = 'application/json', signal) {
   const token = session.token
   const headers = { Accept: accept, Authorization: 'Bearer ' + token }
   if (body !== undefined) headers['Content-Type'] = 'application/json'
   const response = await fetch('.' + path, {
-    headers, method, body: JSON.stringify(body), cache: 'no-store', redirect: 'error',
+    headers, method, signal, body: JSON.stringify(body), cache: 'no-store', redirect: 'error',
   })
   if (!response.ok) {
     const detail = (await response.json().catch(() => null))?.detail
@@ -51,6 +51,34 @@ const app = Vue.createApp({
       session.error = ''
     },
     logout,
+  },
+})
+app.component('queue-thumbnail', {
+  props: {job:String},
+  emits: ['play'],
+  data:()=>({url:'', failed:false}),
+  template: `<button class="queue-thumb" aria-label="播放归档视频" @click="$emit('play',$event)">
+    <img v-if="url" :src="url" alt=""><span v-if="!url && failed">预览不可用</span>
+    <i v-else aria-hidden="true"></i></button>`,
+  mounted(){
+    if(!window.IntersectionObserver){this.load();return}
+    this.observer=new IntersectionObserver(entries=>{
+      if(entries.some(entry=>entry.isIntersecting)){this.observer.disconnect();this.load()}
+    },{root:this.$el.closest('.queue-scroll'),rootMargin:'84px'})
+    this.observer.observe(this.$el)
+  },
+  beforeUnmount(){this.observer?.disconnect();this.controller?.abort();if(this.url)URL.revokeObjectURL(this.url)},
+  methods:{
+    async load(){
+      const controller=new AbortController()
+      this.controller=controller
+      try{
+        const res=await fetchHub('/admin/platform/tasks/'+encodeURIComponent(this.job)+'/thumbnail',
+          'GET',undefined,'image/jpeg',controller.signal)
+        const blob=await res.blob()
+        if(!controller.signal.aborted)this.url=URL.createObjectURL(blob)
+      }catch(e){if(!controller.signal.aborted)this.failed=true}
+    },
   },
 })
 app.component('task-detail', taskDetail)

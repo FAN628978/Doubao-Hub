@@ -6,13 +6,15 @@ import mimetypes
 import os
 import re
 import sqlite3
+import tempfile
+from threading import BoundedSemaphore
 import time
 from functools import lru_cache
 from typing import Literal
 from urllib.parse import quote
 
 from fastapi import HTTPException
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
@@ -242,3 +244,36 @@ def asset(task_id, seq, purpose, range_header):
     except BaseException:
         conn.close()
         raise
+
+# Historical archives are populated on demand. Limit concurrent decoders and S3 transfers.
+thumbnail_slots = BoundedSemaphore(2)
+
+
+def thumbnail(task_id):
+    with db() as c:
+        job = find_job(c, task_id)
+        row = c.execute(ARCHIVES + " WHERE t.job=?", (job,)).fetchone()
+    if archive(row, cached=True)["state"] != "available":
+        raise HTTPException(404, "视频尚未归档或文件不可用")
+    with thumbnail_slots:
+        with db() as c:
+            stored = c.execute("SELECT jpeg FROM video_thumbnails WHERE task=?", (row["id"],)).fetchone()
+        if stored:
+            data = stored[0]
+        else:
+            if row["backend"] == "s3":
+                with tempfile.NamedTemporaryFile(suffix=".mp4") as f:
+                    try:
+                        result_storage.s3().download_fileobj(result_storage.bucket(), row["object_key"], f)
+                    except Exception as exc:
+                        raise HTTPException(503, "暂时无法读取归档") from exc
+                    f.flush()
+                    data = result_storage.thumbnail(f.name)
+            else:
+                data = result_storage.thumbnail(video_path(row["id"]))
+            if not data:
+                raise HTTPException(503, "暂时无法提取视频缩略图")
+            with db(True) as c:
+                c.execute("""INSERT OR REPLACE INTO video_thumbnails SELECT id,? FROM seedance_tasks
+                             WHERE id=? AND media_removed=0""", (data, row["id"]))
+    return Response(data, media_type="image/jpeg", headers={"Cache-Control": "private, no-store"})

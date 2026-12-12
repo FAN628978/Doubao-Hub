@@ -267,6 +267,12 @@ def test_s3_roundtrip_with_sdk(api,monkeypatch):
                   files={"file":("vid.mp4",SAMPLE)}).raise_for_status()
         data = http.get(TASKS+"/"+tid,headers=auth).json()
         assert http.get(urlsplit(data["content"]["video_url"]).path).content == SAMPLE
+        preview = f"/admin/platform/tasks/{tid}/thumbnail"
+        image = http.get(preview, headers=admin).raise_for_status().content
+        assert image.startswith(b"\xff\xd8")
+        with db(True) as c:
+            c.execute("DELETE FROM video_thumbnails WHERE task=?", (tid,))
+        assert http.get(preview, headers=admin).raise_for_status().content == image
         media = "/admin/platform/tasks/" + tid + "/video"
         response = http.get(media, headers={**admin, "Range":"bytes=-256"})
         assert response.status_code == 206 and response.content == SAMPLE[-256:]

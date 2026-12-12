@@ -40,7 +40,7 @@ export async function downloadMedia(request, id, seq=null) {
 
 export const taskDetail = {
   template: '#task-detail-view',
-  props: ['job', 'initialTab', 'playRequest', 'request'],
+  props: {job:String, initialTab:Number, playRequest:Number, request:Function, drawer:Boolean},
   emits: ['close'],
   data() {
     return {d:null, tab:this.initialTab, tabs:['提交参数','参考素材','生成视频','执行记录','原始 JSON'],
@@ -75,6 +75,7 @@ export const taskDetail = {
     },
   },
   methods: {
+    closeZoom(event) { if (this.zoom) { this.zoom = null; event.preventDefault() } },
     label(k) { return labels[k] || k },
     state(k) { return stateNames[k] || k },
     fmt(t) { return t ? new Date(t * 1000).toLocaleString('zh-CN', {hour12:false}) : '未记录' },

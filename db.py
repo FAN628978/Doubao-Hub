@@ -119,7 +119,7 @@ def init():
                      (SELECT 'account:' || a.id FROM billing_accounts a WHERE a.key_hash IS NOT NULL
                       AND a.name=seedance_tasks.owner), 'legacy:' || owner) WHERE instr(owner,':')=0""")
         for table, additions in (
-            ("generation_requests", {"parameter_sources": "TEXT"}),
+            ("generation_requests", {"parameter_sources": "TEXT", "reference_count": "INTEGER"}),
             ("nodes", {"deleted":"INTEGER NOT NULL DEFAULT 0", "priority":"INTEGER NOT NULL DEFAULT 0"}),
             ("jobs", {"target_node":"TEXT REFERENCES nodes(id)", "pin_order":"INTEGER NOT NULL DEFAULT 0",
                       "first_report":"REAL NOT NULL DEFAULT 0"}),
@@ -128,6 +128,11 @@ def init():
             for column, definition in additions.items():
                 if column not in columns:
                     c.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+        c.execute("""UPDATE generation_requests SET reference_count=(SELECT count(*) FROM json_each(request,'$.content') e
+                     WHERE json_extract(e.value,'$.type') IN ('image_url','video_url','audio_url'))
+                     WHERE reference_count IS NULL""")
+        c.execute("""CREATE TABLE IF NOT EXISTS video_thumbnails(
+                     task TEXT PRIMARY KEY REFERENCES seedance_tasks(id), jpeg BLOB NOT NULL)""")
         job_columns = {r["name"] for r in c.execute("PRAGMA table_info(jobs)")}
         if "video_delivered" not in job_columns:
             c.execute("ALTER TABLE jobs ADD COLUMN video_delivered INTEGER NOT NULL DEFAULT 0")

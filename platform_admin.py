@@ -112,6 +112,11 @@ def update_settings(settings: Settings):
     return {"ok":True}
 
 
+@router.get("/tasks/{task_id}/thumbnail")
+def task_thumbnail(task_id: str):
+    return admin_media.thumbnail(task_id)
+
+
 @router.get("/tasks/{task_id}")
 def task_detail(task_id: str, raw: bool = False):
     return task_inspection.task_detail(task_id, raw)

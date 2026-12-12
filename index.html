@@ -4,9 +4,9 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>豆包调度中心</title>
-  <link rel="stylesheet" href="./static/hub.css">
+  <link rel="stylesheet" href="./static/hub.css?v=queue2">
   <script defer src="./static/vue.global.prod.js"></script>
-  <script type="module" src="./static/standalone.js"></script>
+  <script type="module" src="./static/standalone.js?v=queue2"></script>
 </head>
 <body>
   <div id="app" v-cloak>
@@ -21,7 +21,7 @@
     </main>
   </div>
   <script type="text/x-template" id="dashboard-view">
-<div class="hub-dashboard">
+<div class="hub-dashboard" :inert="page===pages[3] && !!detailJob">
 <main v-if="!ready" class="login"><h1>{{err ? '调度中心暂不可用' : '正在连接调度中心…'}}</h1><p v-if="err" role="alert">{{err}}</p><button v-if="err" @click="refresh">重试</button></main>
 <div v-else class="shell"><aside><div class="brand">豆包调度中心</div><nav aria-label="调度中心分类"><button v-for="(n,i) in pages" :class="{active:page===n}" @click="go(n)"><i>{{icons[i]}}</i>{{n}}</button></nav><button class="logout" @click="$emit('logout')">退出登录</button></aside><main class="content"><header><div><small>调度工作台 / {{page}}</small><h1>{{page}}</h1></div><div class="sync"><span class="dot" :class="{bad:err}"></span>{{err?'同步异常':'已同步'}} · {{updated}} <button @click="refresh">刷新</button></div></header><div v-if="err" role="alert" class="alert">{{err}}</div>
 <template v-if="page===pages[0]"><div class="metrics"><article v-for="m in metrics"><small>{{m[0]}}</small><strong>{{m[1]}}</strong><span>{{m[2]}}</span></article></div>
@@ -113,60 +113,92 @@
   </table>
   <p class="empty" v-if="!accounts.length">暂无匹配账号</p>
 </section>
-<section v-if="page===pages[3]">
-  <div class="dispatch-control"><div><h2 id="auto-dispatch">自动派发</h2>
-    <small>{{s.auto_dispatch?'新任务按电脑优先级和可用容量派发。':'新任务在中央队列等待人工派发。'}}</small></div>
-    <button class="dispatch-switch" role="switch" aria-labelledby="auto-dispatch" :aria-checked="!!s.auto_dispatch" :disabled="working" @click="toggleDispatch">
-      <i aria-hidden="true"></i>{{s.auto_dispatch?'已开启':'已关闭'}}</button></div>
-</section>
-<section v-if="page===pages[3]" class="queue-section">
-  <div class="section-title queue-heading"><h2>全部任务 <span>{{jobCount}}</span></h2>
-    <input type="search" v-model="filter" placeholder="筛选本页任务" aria-label="筛选本页任务" @input="selected=[]"></div>
-  <div v-if="waiting.length" class="batch-actions">
-    <label><input type="checkbox" :checked="waiting.every(j=>selected.includes(j.id))"
-      @change="selected=$event.target.checked?waiting.map(j=>j.id):[]">全选本页待派发任务</label>
-    <button v-if="selected.length" :disabled="working" @click="dispatchJobs(selected)">批量派发（{{selected.length}}）</button>
+<template v-if="page===pages[3]">
+  <div class="queue-totals" aria-label="全部任务统计">
+    <button v-for="tile in summaryTiles" :key="tile.key" :class="{chosen:qStatus===tile.key}" :aria-pressed="qStatus===tile.key"
+      @click="qStatus=tile.key;queuePage(1)"><span>{{tile.label}}</span><strong>{{tile.value.toLocaleString()}}</strong></button>
   </div>
-  <p class="action-note" role="status" v-if="queueFeedback">{{queueFeedback}}</p>
-  <ul class="queue-list">
-    <li v-for="j in jobs" :key="j.id" class="queue-item" :class="{'is-expanded':detailJob===j.id}">
-      <div class="queue-row">
-        <div class="queue-name">
-          <input v-if="j.phase==='waiting'" v-model="selected" type="checkbox" :value="j.id" :aria-label="'选择 '+j.id">
-          <button class="task-link" :title="j.title" :aria-expanded="detailJob===j.id" :aria-controls="detailJob===j.id ? 'task-detail-'+j.id : undefined" @click="toggleTask(j.id,$event)">{{j.title||'视频任务'}}</button>
-        </div>
-        <span class="job-state" :class="jobTone(j)">{{jobStatus(j)}}</span>
-        <div class="queue-quick">
-          <button v-if="j.can_play" class="row-primary" aria-label="播放视频" @click="playTask(j.id,$event)">播放</button>
-          <button v-else-if="j.phase==='waiting'" class="row-primary" :disabled="working" @click="dispatchJobs([j.id],j.id)">派发</button>
-        </div>
-        <div class="queue-more" @focusout="moreJob===j.id && !$event.currentTarget.contains($event.relatedTarget) && closeMore()" @keydown.esc.stop="closeMore(true)">
-          <button class="more-trigger" aria-label="更多操作" title="更多操作" :aria-expanded="moreJob===j.id" @click="toggleMore(j.id,$event)">⋯</button>
-          <div v-if="moreJob===j.id" class="row-menu">
-            <button @click="toggleTask(j.id,$event)">{{detailJob===j.id?'收起详情':'查看详情'}}</button>
-            <button v-if="j.can_play" :disabled="downloadBusy[j.id]" @click="closeMore(true);downloadTask(j.id)">下载视频</button>
-            <template v-if="j.phase==='waiting'">
-              <label>派发目标<select :aria-label="'指定电脑 '+j.id" :value="j.target_node||''" :disabled="working" @change="setTarget(j,$event.target);closeMore(true)">
-                <option value="">按优先级选电脑</option><option v-for="n in s.nodes" :key="n.id" :value="n.id">{{nodeLabel(n.id)}}（{{nodeState(n)}}）</option>
-              </select></label>
-              <button :disabled="working" @click="closeMore(true);pin(j)">置顶</button>
-            </template>
-            <button class="danger" v-if="j.phase!=='closed' && !['downloaded','failed'].includes(j.status)" :disabled="working" @click="closeMore(true);cancelId=j.id">取消任务</button>
-          </div>
-        </div>
+  <section class="queue-workspace">
+    <div class="queue-toolbar">
+      <h2>任务列表</h2>
+      <div class="queue-toolbar-actions">
+        <label class="auto-label"><span>自动派发</span><button class="dispatch-switch" role="switch" aria-label="自动派发" :aria-checked="!!queue.auto_dispatch" :disabled="working" @click="toggleDispatch"><i aria-hidden="true"></i></button></label>
+        <button class="primary" :disabled="!selected.length || working" @click="dispatchJobs(selected)">批量派发<span v-if="selected.length">（{{selected.length}}）</span></button>
       </div>
-      <div v-if="cancelId===j.id" class="cancel-confirm" @keydown.esc="cancelId=null">
-        <span>确认取消此任务？取消成功后会退回已扣秒数。</span>
-        <button @click="cancelId=null">保留任务</button><button class="danger" :disabled="working" @click="cancelJob(j)">确认取消</button>
+    </div>
+    <div class="queue-filters">
+      <label class="queue-search">关键词<input type="search" v-model="qSearch" maxlength="256" placeholder="搜索提示词、任务 ID 或模型" @input="searchQueue" @keydown.enter.prevent="queuePage(1)"></label>
+      <label>任务状态<select v-model="qStatus" @change="queuePage(1)"><option value="">全部状态</option>
+        <option v-for="(name,key) in queueStates" :value="key">{{name}}</option></select></label>
+      <label>API 调用方<select v-model="qCaller" @change="queuePage(1)"><option value="">全部调用方</option>
+        <option v-for="a in queue.callers" :value="a.id">{{a.name}}</option></select></label>
+      <label>执行电脑<select v-model="qNode" @change="queuePage(1)"><option value="">全部电脑</option>
+        <option v-for="n in queue.nodes" :key="n.id" :value="n.id">{{queueNodeName(n.id)}}</option></select></label>
+      <button v-if="qSearch||qStatus||qCaller||qNode" class="clear-filters" @click="resetQueue">清除筛选</button>
+    </div>
+    <p v-if="queueFeedback" class="action-note" role="status">{{queueFeedback}}</p>
+    <p v-if="queueNote" class="action-note" :class="{'has-error':queueNote.error}" role="status">{{queueNote.text}}
+      <a v-if="queueNote.url" :href="queueNote.url" download referrerpolicy="no-referrer">手动下载</a>
+      <button aria-label="关闭提示" @click="noteId=null">×</button></p>
+    <div v-if="cancelItem" class="cancel-confirm">
+      <span>确认取消「{{cancelItem.title||cancelItem.id}}」？取消成功后会退回已扣秒数。</span>
+      <button @click="cancelId=null">保留任务</button><button class="danger" @click="cancelJob(cancelItem)" :disabled="working">确认取消</button>
+    </div>
+    <div ref="queueScroll" class="queue-scroll" @scroll.passive="closeMore()">
+      <table class="queue-table" aria-label="视频生成任务">
+        <colgroup><col class="qc-check"><col class="qc-thumb"><col class="qc-info"><col class="qc-params"><col class="qc-caller"><col class="qc-node"><col class="qc-state"><col class="qc-return"><col class="qc-time"><col class="qc-actions"></colgroup>
+        <thead><tr><th><input type="checkbox" aria-label="全选本页待派发任务" :disabled="!waiting.length" :checked="waiting.length>0 && selected.length===waiting.length"
+           :indeterminate="selected.length>0 && selected.length<waiting.length" @change="selected=$event.target.checked?waiting.map(j=>j.id):[]"></th>
+          <th>视频</th><th>任务信息</th><th>生成参数</th><th>API 调用方</th><th>执行电脑</th><th>任务状态</th><th>回传状态</th><th>提交时间</th><th>操作</th></tr></thead>
+        <tbody><tr v-for="j in jobs" :key="j.id" class="queue-item" :class="{picked:selected.includes(j.id)}">
+          <td><input type="checkbox" v-model="selected" :value="j.id" :disabled="j.phase!=='waiting'" :aria-label="'选择 '+j.id" :title="j.phase==='waiting'?'选择任务':'仅待派发任务可批量派发'"></td>
+          <td><queue-thumbnail v-if="j.can_play" :job="j.id" @play="playTask(j.id,$event)"></queue-thumbnail>
+            <div v-else class="no-frame" title="暂无可播放归档">—</div></td>
+          <td><div class="queue-cell"><button class="task-link cut" aria-haspopup="dialog" :title="j.prompt||j.title" @click="toggleTask(j.id,$event)">{{j.prompt||j.title||'视频任务'}}</button>
+            <small class="cut queue-id" :title="j.task_id||j.id">{{j.task_id||j.id}}</small></div></td>
+          <td><div class="queue-cell"><span class="cut" :title="j.model">{{j.model||'未记录'}}</span>
+            <small>{{j.duration??'—'}} 秒 · {{j.ratio||'—'}} · {{j.references_count}} 个素材</small></div></td>
+          <td><span class="cut" :title="j.caller">{{j.caller||'未记录'}}</span></td>
+          <td><span class="cut" :title="queueNodeName(j.node||j.target_node)">{{queueNodeName(j.node||j.target_node)}}</span></td>
+          <td><div class="queue-cell"><span class="job-state" :class="j.state">{{jobStatus(j)}}</span>
+            <div v-if="j.state==='running' && Number.isFinite(j.snapshot.progress)" class="queue-progress"><progress max="100" :value="j.snapshot.progress" aria-label="节点上报进度"></progress><small>{{j.snapshot.progress}}%</small></div></div></td>
+          <td><span class="delivery-label" :class="{'has-error':j.delivery==='failed'}">{{deliveryLabel(j)}}</span></td>
+          <td><time class="queue-cell"><span>{{queueDate(j.created)}}</span><small>{{queueTime(j.created)}}</small></time></td>
+          <td><div class="queue-actions">
+            <button v-if="j.can_play" class="row-primary" @click="playTask(j.id,$event)">播放</button>
+            <button v-else-if="j.phase==='waiting'" class="row-primary" :disabled="working" @click="dispatchJobs([j.id],j.id)">派发</button>
+            <button v-else class="row-primary" @click="toggleTask(j.id,$event)">详情</button>
+            <button class="more-trigger" aria-label="更多操作" :aria-expanded="moreJob===j.id" @click="toggleMore(j.id,$event)">⋯</button>
+          </div></td>
+        </tr></tbody>
+      </table>
+      <p class="empty" v-if="!jobs.length">{{queueLoading?'正在读取任务…':'暂无匹配任务'}}</p>
+    </div>
+    <footer class="queue-pages"><span>共 {{queue.total}} 条<span v-if="selected.length"> · 已选 {{selected.length}} 条</span></span>
+      <div><select aria-label="每页条数" v-model.number="qSize" @change="queuePage(1)"><option v-for="n in [25,50,100]" :value="n">{{n}} 条 / 页</option></select>
+        <button :disabled="qPage<=1" @click="queuePage(qPage-1)">上一页</button>
+        <label><input type="number" aria-label="页码" min="1" :max="pageCount" :value="qPage" @change="queuePage($event.target.value)"> / {{pageCount}}</label>
+        <button :disabled="qPage>=pageCount" @click="queuePage(qPage+1)">下一页</button></div>
+    </footer>
+  </section>
+  <teleport to="body">
+    <div v-if="menuItem" class="queue-menu" :style="menuStyle" @keydown.esc="closeMore(true)">
+      <button @click="toggleTask(menuItem.id,$event)">查看详情</button>
+      <button v-if="menuItem.can_play" @click="downloadTask(menuItem.id);closeMore(true)">下载视频</button>
+      <template v-if="menuItem.phase==='waiting'">
+        <label>派发目标<select aria-label="指定电脑" :value="menuItem.target_node||''" :disabled="working" @change="setTarget(menuItem,$event.target);closeMore(true)">
+          <option value="">按优先级选电脑</option><option v-for="n in queue.nodes.filter(n=>!n.deleted)" :value="n.id">{{n.name||n.id}}（{{nodeState(n)}}）</option></select></label>
+        <button :disabled="working" @click="pin(menuItem);closeMore(true)">置顶</button>
+      </template>
+      <button v-if="menuItem.phase!=='closed' && !['downloaded','failed'].includes(menuItem.status)" class="danger" @click="cancelId=menuItem.id;closeMore(true)">取消任务</button>
+    </div>
+    <div v-if="detailJob" class="queue-backdrop" @click.self="closeDetail">
+      <div ref="drawer" class="queue-drawer" role="dialog" aria-modal="true" :aria-labelledby="'detail-title-'+detailJob" tabindex="-1">
+        <task-detail :key="detailJob" :job="detailJob" :initial-tab="detailTab" :play-request="detailPlay" :request="api" drawer @close="closeDetail"></task-detail>
       </div>
-      <p v-if="rowNotes[j.id]" role="status" class="action-note" :class="{'has-error':rowNotes[j.id].error}">{{rowNotes[j.id].text}}
-        <a v-if="rowNotes[j.id].url" :href="rowNotes[j.id].url" :download="j.id+'.mp4'" referrerpolicy="no-referrer">手动下载</a></p>
-      <task-detail v-if="detailJob===j.id" :job="j.id" :initial-tab="detailTab" :play-request="detailPlay" :request="api" @close="closeDetail"></task-detail>
-    </li>
-  </ul>
-  <p class="empty" v-if="!jobs.length">{{filter?'暂无匹配任务':'暂无任务'}}</p>
-  <footer v-if="offset || jobCount>100"><button :disabled="!offset" @click="offset-=100;refresh()">上一页</button><span>第 {{offset/100+1}} 页</span><button :disabled="offset+100>=jobCount" @click="offset+=100;refresh()">下一页</button></footer>
-</section>
+    </div>
+  </teleport>
+</template>
 <section v-if="page===pages[5]"><div class="section-title"><h2>API 调用方密钥</h2><button @click="openResource('/docs')">下载 API 文档</button></div><form class="keyform" @submit.prevent="issueKey"><label>名称<input required maxlength="64" v-model.trim="keyName" placeholder="例如 studio"></label><button class="primary">签发密钥</button></form><div v-if="issued" class="secret"><b>请保存本次签发的密钥</b><input readonly :value="issued" @focus="$event.target.select()"><button @click="issued=''">已保存</button></div>
   <p>密钥初始额度为 0 秒。任务提交成功后，按请求的视频时长扣减额度。</p>
   <table><thead><tr><th>名称</th><th>可用秒数</th><th>提交任务</th><th>已用秒数</th><th>已退秒数</th><th>签发时间</th><th>操作</th></tr></thead>
@@ -222,9 +254,9 @@
 </div>
   </script>
 <script type="text/x-template" id="task-detail-view">
-<div ref="panel" :id="'task-detail-'+job" class="task-detail-panel" role="region" :aria-labelledby="'detail-title-'+job" @keydown.esc="zoom=null">
+<div ref="panel" :id="'task-detail-'+job" class="task-detail-panel" role="region" :aria-labelledby="'detail-title-'+job" @keydown.esc="closeZoom">
   <header><div><small>{{job}}</small><h2 :id="'detail-title-'+job">{{d?.title || '任务详情'}}</h2></div>
-    <div class="node-actions"><button :disabled="busy" @click="load">刷新详情</button><button @click="$emit('close')">收起详情</button></div></header>
+    <div class="node-actions"><button :disabled="busy" @click="load">刷新详情</button><button @click="$emit('close')">{{drawer?'关闭详情':'收起详情'}}</button></div></header>
   <div class="detail-tabs" aria-label="详情标签页"><button v-for="(name,i) in tabs" :aria-pressed="tab===i" @click="select(i)" :disabled="!d">{{name}}</button></div>
   <div class="detail-body">
     <p class="alert" v-if="error" role="alert">{{error}} <button @click="retry">重新读取</button></p><p v-if="notice" role="status">{{notice}}</p>
