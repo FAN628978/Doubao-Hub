@@ -33,7 +33,7 @@ def digest(value):
 
 def event(c, category, subject, message):
     c.execute("INSERT INTO events(t,category,subject,message) VALUES(?,?,?,?)",
-              (int(time.time()), category, subject, message))
+              (time.time() if subject.startswith("job_") else int(time.time()), category, subject, message))
 
 
 def issue(c, role, name, value=None):
@@ -105,6 +105,7 @@ def init():
         CREATE UNIQUE INDEX IF NOT EXISTS live_command ON commands(job)
           WHERE state IN ('pending','running');
         CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY,t INTEGER,category TEXT,subject TEXT,message TEXT);
+        CREATE INDEX IF NOT EXISTS events_by_subject ON events(subject,t,id);
         """)
     with db() as c:
         c.executescript((Path(__file__).parent / "migrations/002_platform.sql").read_text())
@@ -118,6 +119,7 @@ def init():
                      (SELECT 'account:' || a.id FROM billing_accounts a WHERE a.key_hash IS NOT NULL
                       AND a.name=seedance_tasks.owner), 'legacy:' || owner) WHERE instr(owner,':')=0""")
         for table, additions in (
+            ("generation_requests", {"parameter_sources": "TEXT"}),
             ("nodes", {"deleted":"INTEGER NOT NULL DEFAULT 0", "priority":"INTEGER NOT NULL DEFAULT 0"}),
             ("jobs", {"target_node":"TEXT REFERENCES nodes(id)", "pin_order":"INTEGER NOT NULL DEFAULT 0",
                       "first_report":"REAL NOT NULL DEFAULT 0"}),

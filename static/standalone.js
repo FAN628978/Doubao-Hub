@@ -1,5 +1,7 @@
 import { dashboardOptions } from './hub.js'
 
+import { taskDetail } from './task-detail.js'
+
 const storageKey = 'doubao-hub-admin:' + location.pathname
 const session = Vue.reactive({
   token: sessionStorage.getItem(storageKey) || '',
@@ -51,6 +53,7 @@ const app = Vue.createApp({
     logout,
   },
 })
+app.component('task-detail', taskDetail)
 app.component('dashboard', {
   ...dashboardOptions({
     request: async (path, method, body) => (await fetchHub(path, method, body)).json(),

@@ -22,6 +22,8 @@ from fastapi.security import APIKeyHeader
 from pydantic import BaseModel, Field
 from starlette.datastructures import Headers
 
+import admin_media
+from task_inspection import sanitize
 import platform_admin
 import model_catalog
 import gateway
@@ -175,6 +177,20 @@ def admin(request: Request):
 
 
 app.include_router(platform_admin.router, dependencies=[Depends(admin)])
+
+
+@app.get("/admin/platform/tasks/{task_id}/video")
+def admin_video(task_id: str, request: Request, purpose: Literal["play", "download"] = "play",
+                expires: int = 0, signature: str | None = None):
+    admin_media.authorize(request, admin, task_id, "video", purpose, expires, signature)
+    return admin_media.video(task_id, purpose, request.headers.get("range"))
+
+
+@app.get("/admin/platform/tasks/{task_id}/assets/{seq}")
+def admin_asset(task_id: str, seq: int, request: Request, purpose: Literal["play", "download"] = "play",
+                expires: int = 0, signature: str | None = None):
+    admin_media.authorize(request, admin, task_id, f"assets/{seq}", purpose, expires, signature)
+    return admin_media.asset(task_id, seq, purpose, request.headers.get("range"))
 
 
 @app.get("/", include_in_schema=False)
@@ -420,6 +436,7 @@ def candidates(c, jid, duration, target=None, exclude_job=""):
 
 def reserve(c, jid, node, lease):
     c.execute("UPDATE jobs SET phase='offered',node=?,lease=? WHERE id=? AND phase='waiting'", (node,lease,jid))
+    event(c, "派发", jid, "预留节点 " + node)
     c.execute("UPDATE nodes SET last_claim=? WHERE id=?", (time.time(),node))
 
 
@@ -432,6 +449,7 @@ def claim(node: str = Depends(agent)):
         if offered:
             if offered["lease"] == -1:
                 c.execute("UPDATE jobs SET lease=? WHERE id=?", (time.time()+20,offered["id"]))
+            event(c, "领取", offered["id"], "节点领取任务 " + node)
             return {"job_id": offered["id"]}
         if auto_dispatch(c):
             for row in c.execute("""SELECT id,duration,target_node FROM (
@@ -444,6 +462,7 @@ def claim(node: str = Depends(agent)):
                 pool = candidates(c, row["id"], row["duration"],row["target_node"])
                 if pool and pool[0] == node:
                     reserve(c,row["id"],node,time.time()+20)
+                    event(c, "领取", row["id"], "节点领取任务 " + node)
                     return {"job_id": row["id"]}
         return {"job_id": None}
 
@@ -884,7 +903,10 @@ def video_durations(day: date, node: str = "", offset: int = Query(0, ge=0),
         c.execute("BEGIN")
         summary = c.execute("SELECT count(*) AS count, COALESCE(sum(j.duration),0) AS seconds " + source, params).fetchone()
         rows = c.execute(details + " LIMIT 100 OFFSET ?", [*params, offset])
-        return {**dict(summary), "rows":[dict(row) for row in rows]}
+        entries = admin_media.mark_playable(c, [dict(row) for row in rows])
+        for entry in entries:
+            entry["title"] = sanitize(entry["title"])
+        return {**dict(summary), "rows": entries}
 
 
 def csv_text(value):
@@ -931,8 +953,10 @@ def state(offset: int = 0, queue: bool = False):
                     "CASE WHEN phase='waiting' THEN created END, created DESC,id") if queue else "created DESC,id"
         jobs = [dict(r) for r in c.execute(f"""SELECT id,title,node,target_node,pin_order,created,status,phase,duration,delivery,snapshot
                   FROM jobs ORDER BY {ordering} LIMIT 100 OFFSET ?""",(max(0,offset),))]
+        admin_media.mark_playable(c, jobs)
         for j in jobs:
-            j["snapshot"] = json.loads(j["snapshot"])
+            j["snapshot"] = sanitize(json.loads(j["snapshot"]))
+            j["title"] = sanitize(j["title"])
         requests = [dict(r) for r in c.execute("""SELECT r.id,r.node,r.name,r.requested,
             EXISTS(SELECT 1 FROM nodes n WHERE n.instance=r.instance AND n.deleted=1) AS reapply
             FROM node_requests r WHERE r.rejected=0 ORDER BY r.id""")]
@@ -942,4 +966,4 @@ def state(offset: int = 0, queue: bool = False):
                     UNION ALL SELECT id,name FROM nodes WHERE deleted=1""")),
                 "keys":billing.accounts(c) + [dict(r) for r in c.execute(
                     "SELECT name,role,created FROM keys WHERE role='agent' ORDER BY created DESC")],
-                "logs":[dict(r) for r in c.execute("SELECT * FROM events ORDER BY id DESC LIMIT 200")]}
+                "logs":[sanitize(dict(r)) for r in c.execute("SELECT * FROM events ORDER BY id DESC LIMIT 200")]}

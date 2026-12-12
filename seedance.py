@@ -175,7 +175,7 @@ class Creation(Input):
     omni_reference_task_type: Literal["auto", "reference"] = "auto"
 
 
-def inputs(body):
+def inputs(body, prompt_parameters=None):
     prompt = "\n".join(item.text for item in body.content if isinstance(item, Text)).strip()
     media = [item for item in body.content if not isinstance(item, Text)]
     roles = sorted(item.role for item in media)
@@ -214,6 +214,8 @@ def inputs(body):
             else:
                 raise HTTPException(400, f"执行节点不支持提示词参数 --{name}")
         prompt = prompt[:match.start()].rstrip()
+    if prompt_parameters is not None:
+        prompt_parameters.update(overrides)
     if overrides:
         try:
             body = Creation.model_validate({**body.model_dump(), **overrides})
@@ -296,7 +298,8 @@ def create(body: Creation, owner: int = Depends(caller),
             return {"id": replay}
     if body.callback_url:
         parse_url(body.callback_url)
-    prompt, needs = inputs(body)
+    prompt_parameters = {}
+    prompt, needs = inputs(body, prompt_parameters)
     with db() as c:
         model_catalog.validate(c, needs)
         if not gateway.allowed(gateway.active_policy(c, owner), body.model):
@@ -329,8 +332,10 @@ def create(body: Creation, owner: int = Depends(caller),
         gateway.admit(c, owner, needs["duration"], body.model)
         model_catalog.validate(c, needs)
         insert_job(c, jid, "seedance-" + number, digest(task_id), fields, [])
-        c.execute("INSERT INTO generation_requests(job,request,requirements) VALUES(?,?,?)",
-                  (jid, body.model_dump_json(exclude_unset=True), json.dumps(needs)))
+        defaults = body.model_dump(exclude=body.model_fields_set | prompt_parameters.keys(), exclude_none=True)
+        sources_record = {"defaults": defaults, "prompt_parameters": prompt_parameters}
+        c.execute("INSERT INTO generation_requests(job,request,requirements,parameter_sources) VALUES(?,?,?,?)",
+                  (jid, body.model_dump_json(exclude_unset=True), json.dumps(needs), json.dumps(sources_record)))
         if sources:
             c.execute("UPDATE jobs SET phase='preparing' WHERE id=?", (jid,))
         billing.charge(c, owner, jid, needs["duration"], "Seedance")
@@ -361,7 +366,8 @@ def snapshot(row):
         result.update(duration=row["duration"], ratio=row["ratio"], content={"video_url":
                       f"{row['base']}/platform/v1/media/{row['id']}/{row['download_key']}.mp4"})
         if row["video_metadata"]:
-            result.update(json.loads(row["video_metadata"]))
+            result.update({k: v for k, v in json.loads(row["video_metadata"]).items()
+                           if k not in ("width", "height", "duration_seconds")})
     return result
 
 
@@ -496,11 +502,13 @@ def upload_task(c, number, token):
 
 def save_video(source, task_id, number, token):
     path = video_path(task_id)
-    path.parent.mkdir(exist_ok=True, mode=0o700)
-    dest = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
-    tmp = Path(dest.name)
+    tmp = None
     try:
-        with dest:
+        with db(True) as c:
+            event(c, "回传", "job_" + number, "收到视频文件，开始校验")
+        path.parent.mkdir(exist_ok=True, mode=0o700)
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as dest:
+            tmp = Path(dest.name)
             size = 0
             checksum = hashlib.sha256()
             while chunk := source.read(1024 * 1024):
@@ -561,9 +569,18 @@ def save_video(source, task_id, number, token):
             transition(c, jid, "succeeded")
             c.execute("""UPDATE jobs SET status='downloaded',delivery='delivered',settled=1,
                          video_delivered=1,video_delivered_at=? WHERE id=?""",(int(time.time()),jid))
+            event(c, "归档", jid, "已保存并校验视频（" + backend + "）")
             event(c,"状态",jid,"downloaded / delivered")
+    except Exception as exc:
+        reason = exc.detail if isinstance(exc, HTTPException) else "归档存储写入失败"
+        with db(True) as c:
+            c.execute("INSERT INTO execution_records(job,at,status,snapshot) VALUES(?,?,?,?)",
+                      ("job_" + number, time.time(), "archive_failed",
+                       json.dumps({"error_code": "ArchiveFailed", "error_message": reason})))
+        raise
     finally:
-        tmp.unlink(missing_ok=True)
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
 
 
 @router.post("/worker/results/{number}")
@@ -675,6 +692,7 @@ def prepare_one():
                            AND g.prepare_after<=? ORDER BY j.created LIMIT 1""", (now,)).fetchone()
         if not row:
             return False
+        event(c, "素材", row["job"], "开始准备参考素材")
         lease = now + 600
         c.execute("UPDATE generation_requests SET prepare_after=? WHERE job=?", (lease,row["job"]))
     failure = None
@@ -688,10 +706,12 @@ def prepare_one():
         if not live:
             return True
         if failure is None:
+            event(c, "素材", row["job"], "参考素材已持久化")
             c.executemany("INSERT INTO assets VALUES(?,?,?,?,?)",
                           [(row["job"],i,field,mime,data) for i,(field,mime,data) in enumerate(files)])
             c.execute("UPDATE jobs SET phase='waiting' WHERE id=?", (row["job"],))
         elif row["attempts"] < 3 and (not isinstance(failure, HTTPException) or failure.status_code >= 500):
+            event(c, "素材", row["job"], "素材准备失败，等待重试")
             c.execute("UPDATE generation_requests SET prepare_after=?,attempts=attempts+1 WHERE job=?",
                       (time.time()+2**row["attempts"], row["job"]))
         else:

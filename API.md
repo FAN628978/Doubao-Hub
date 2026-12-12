@@ -209,3 +209,30 @@ Windows Agent 对接顺序如下。下面的控制与上传路径供 Worker 使�
 `models:null` 表示所有开放模型，空数组禁止建单。三个额度的 0 表示不限。RPM 按密钥使用滚动 60 秒窗口，并发计算已受理且未结束的任务。每日用量按 UTC 自然日统计成功建单提交的秒数。每把密钥独立拥有任务、素材、余额和流水，同一用户名下的密钥也分别隔离。
 
 节点使用现有心跳、领取、绑定、上报和回传凭据。`PUT /agent/leases/{job_id}` 续租预留或绑定任务，`DELETE /agent/leases/{job_id}` 释放执行前预留。预留过期可重新派发，已开始执行的任务在原节点恢复，心跳自动刷新绑定租约。
+
+### 管理员任务详情与媒体
+
+以下路径中的 `{id}` 可以填 Hub 的 `job_id` 或 Seedance 的 `task_id`。在管理端地址发送 `Authorization: Bearer <管理员密钥>`。任务队列和时长清单通过 `can_play` 标识有可读归档的记录。S3 对象大小检查在列表中最多缓存 30 秒，打开详情与读取媒体时重新检查。
+
+| 方法与路径 | 返回内容 |
+| --- | --- |
+| `GET /admin/platform/tasks/{id}` | 任务标识、调用方、节点、已记录的执行账号、时间、提示词、参数来源、素材、执行记录、归档与探测结果 |
+| `GET /admin/platform/tasks/{id}?raw=true` | 单独返回脱敏后的完整原始提交，包括内联 Base64。未保存原请求的历史任务返回 404 |
+| `GET /admin/platform/tasks/{id}/assets` | 按提交顺序排列的素材。每项包含从 0 开始的 `seq`、`kind`、`role`、`mime`、字节数与文件状态 |
+| `GET /admin/platform/tasks/{id}/assets/{seq}` | 从 Hub 素材存储流式读取指定序号的文件。任务副本缺失时可读取同一调用方已上传的原件 |
+| `GET /admin/platform/tasks/{id}/video` | 从本地归档或 S3 流式读取 MP4。尚未归档或已清理返回 404，存储暂不可用返回 503 |
+| `POST /admin/platform/tasks/{id}/playback-token` | 返回 `url` 和 Unix 秒数 `expires_at`。默认签发视频播放链接，有效期 600 秒 |
+
+详情的 `request` 是用户提交值，大段 Base64 以折叠标记代替。`defaults` 保存建单时采用的默认值，`prompt_parameters` 保存从提示词后缀解析的选项，`requirements` 是调度要求。`worker_parameters` 为 Hub 保存的节点任务字段，结合 `worker_bound` 判断是否已有节点执行记录。`result` 来自归档时对成品的探测。历史记录缺少的字段返回 `null` 或空集合。原始请求视图和导出均对凭据、外部 URL 的路径与查询参数脱敏。
+
+`archive.state` 可为 `available`（可读）、`pending`（等待回传）、`unarchived`（已结束但未归档）、`archive_failed`（最近归档尝试失败且尚无可读归档）、`removed`（已清理）、`missing`（文件缺失）、`incomplete`（大小不符）、`unavailable`（存储暂不可读）或 `unrecorded`（无归档记录）。执行记录中的 `elapsed_seconds` 为距提交时间的秒数，`since_previous_seconds` 为与上一条记录的间隔。
+
+签发接口的 JSON 可传 `{"purpose":"play"}`、`{"purpose":"download"}`，指定素材时再加入 `"seq":0`。浏览器将返回的相对路径接到管理端根地址即可使用。签名限定任务、资源、用途和到期时间，过期或改动后返回 403。下载用途返回附件响应。两个媒体接口都支持单段 `Range: bytes=0-1023`、开放结尾和后缀范围。部分响应返回 206、`Content-Range` 和 `Content-Length`，无效范围返回 416。
+
+```bash
+curl -fsS -H "Authorization: Bearer $HUB_ADMIN_KEY" \
+  "$HUB_URL/admin/platform/tasks/$id"
+curl -fsS -X POST -H "Authorization: Bearer $HUB_ADMIN_KEY" \
+  -H 'Content-Type: application/json' -d '{"purpose":"play"}' \
+  "$HUB_URL/admin/platform/tasks/$id/playback-token"
+```

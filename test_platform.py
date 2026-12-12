@@ -252,7 +252,7 @@ def test_official_ark_sdk(fresh_api):
 
 def test_s3_roundtrip_with_sdk(api,monkeypatch):
     moto = pytest.importorskip("moto")
-    http,_,client,(node,_) = api
+    http,admin,client,(node,_) = api
     auth = client
     monkeypatch.setenv("AWS_DEFAULT_REGION","us-east-1")
     monkeypatch.setenv("HUB_VIDEO_STORAGE","s3")
@@ -267,6 +267,11 @@ def test_s3_roundtrip_with_sdk(api,monkeypatch):
                   files={"file":("vid.mp4",SAMPLE)}).raise_for_status()
         data = http.get(TASKS+"/"+tid,headers=auth).json()
         assert http.get(urlsplit(data["content"]["video_url"]).path).content == SAMPLE
+        media = "/admin/platform/tasks/" + tid + "/video"
+        response = http.get(media, headers={**admin, "Range":"bytes=-256"})
+        assert response.status_code == 206 and response.content == SAMPLE[-256:]
+        assert response.headers["content-range"] == f"bytes {len(SAMPLE)-256}-{len(SAMPLE)-1}/{len(SAMPLE)}"
+        assert http.get(media, headers=admin).content == SAMPLE
         http.delete(TASKS+"/"+tid,headers=auth).raise_for_status()
         seedance.maintain_tasks()
         assert result_storage.s3().list_objects_v2(Bucket="video-archive")["KeyCount"]==0

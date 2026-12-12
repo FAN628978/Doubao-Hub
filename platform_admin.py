@@ -7,6 +7,8 @@ from typing import Annotated
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 
+import admin_media
+import task_inspection
 import gateway
 import model_catalog
 from db import db, event
@@ -111,19 +113,20 @@ def update_settings(settings: Settings):
 
 
 @router.get("/tasks/{task_id}")
-def task_detail(task_id: str):
+def task_detail(task_id: str, raw: bool = False):
+    return task_inspection.task_detail(task_id, raw)
+
+
+@router.get("/tasks/{task_id}/assets")
+def task_assets(task_id: str):
+    return task_inspection.assets(task_id)
+
+
+@router.post("/tasks/{task_id}/playback-token")
+def playback_token(task_id: str, playback: admin_media.Playback = admin_media.Playback()):
     with db() as c:
-        row = c.execute("""SELECT t.job,t.status,g.request,v.backend,v.sha256,v.size,v.metadata
-                           FROM seedance_tasks t LEFT JOIN generation_requests g ON g.job=t.job
-                           LEFT JOIN video_results v ON v.task=t.id WHERE t.id=? OR t.job=?""",
-                        (task_id,task_id)).fetchone()
-        if not row:
-            raise HTTPException(404,"Seedance 任务不存在")
-        records = [dict(r) for r in c.execute(
-            "SELECT at,node,status,snapshot FROM execution_records WHERE job=? ORDER BY id", (row["job"],))]
-        return {"status":row["status"],"request":json.loads(row["request"]) if row["request"] else None,
-                "execution":records,"storage":row["backend"],"sha256":row["sha256"],"bytes":row["size"],
-                "result":json.loads(row["metadata"]) if row["metadata"] else None}
+        job = admin_media.find_job(c, task_id)
+        return admin_media.ticket(c, job, playback)
 
 
 @router.put("/nodes/{node}/legacy-models")

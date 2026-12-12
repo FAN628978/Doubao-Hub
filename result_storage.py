@@ -64,7 +64,8 @@ def probe(path):
         raise HTTPException(400, "回传文件没有有效的视频轨道或时长")
     width, height = video["width"], video["height"]
     divisor = math.gcd(width, height)
-    meta = {"duration":max(1, round(duration)), "ratio":f"{width//divisor}:{height//divisor}",
+    meta = {"width":width, "height":height, "duration_seconds":duration,
+            "duration":max(1, round(duration)), "ratio":f"{width//divisor}:{height//divisor}",
             "generate_audio":any(s["codec_type"] == "audio" for s in info["streams"])}
     if min(width, height) in (480, 720, 1080):
         meta["resolution"] = f"{min(width, height)}p"
