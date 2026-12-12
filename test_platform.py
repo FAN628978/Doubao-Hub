@@ -48,6 +48,35 @@ def platform(http,admin):
     return http.get("/admin/platform",headers=admin).raise_for_status().json()
 
 
+def test_media_settings_apply_to_new_tasks_and_reset_to_environment(api, monkeypatch):
+    http, admin, client, _ = api
+    path = "/admin/platform/media-settings"
+    monkeypatch.setenv("HUB_SEEDANCE_BASE_URL", "http://topnpu.cn:8771")
+    monkeypatch.delenv("HUB_SEEDANCE_UPLOAD_BASE_URL", raising=False)
+    first = create(http, client)
+    changes = {"public_base_url":"https://video.example/", "upload_base_url":"http://node.example:8771",
+               "video_retention_days":7}
+    assert not http.put(path, headers=client, json=changes).is_success
+    http.put(path, headers=admin, json=changes).raise_for_status()
+    second = create(http, client)
+    assert platform(http, admin)["media_settings"]["public_base_url"] == "https://video.example"
+    assert http.put(path, headers=admin, json={"public_base_url":"https://video.example/api/v3"}).status_code == 422
+    http.put(path, headers=admin, json={"upload_base_url":None}).raise_for_status()
+    third = create(http, client)
+    http.put(path, headers=admin, json={"public_base_url":None}).raise_for_status()
+    fourth = create(http, client)
+    with db() as c:
+        for task, base, upload in [(first, "http://topnpu.cn:8771", "http://topnpu.cn:8771"),
+                                   (second, "https://video.example", "http://node.example:8771"),
+                                   (third, "https://video.example", "https://video.example"),
+                                   (fourth, "http://topnpu.cn:8771", "http://topnpu.cn:8771")]:
+            row = c.execute("""SELECT t.base,j.fields FROM seedance_tasks t JOIN jobs j ON t.job=j.id
+                               WHERE t.id=?""", (task,)).fetchone()
+            assert row["base"] == base
+            assert json.loads(row["fields"])["result_push_url"].startswith(upload + "/worker/results/")
+    assert platform(http, admin)["media_settings"] == {"video_retention_days":"7"}
+
+
 def test_policy_atomic_limits_isolation_and_revocation(api):
     http,admin,client,_ = api
     auth = client

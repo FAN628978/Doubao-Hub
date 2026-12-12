@@ -6,7 +6,7 @@
   <title>豆包调度中心</title>
   <link rel="stylesheet" href="./static/hub.css?v=queue2">
   <script defer src="./static/vue.global.prod.js"></script>
-  <script type="module" src="./static/standalone.js?v=queue2"></script>
+  <script type="module" src="./static/standalone.js?v=media-settings"></script>
 </head>
 <body>
   <div id="app" v-cloak>
@@ -229,6 +229,19 @@
     <span>第 {{billingOffset/50+1}} 页</span><button :disabled="!billingReport.has_more" @click="billingPage(billingOffset+50)">下一页</button></footer>
 </section>
 <template v-if="page===pages[8] && platform">
+<section><h2>媒体设置</h2>
+  <form class="keyform" @submit.prevent="saveMediaSettings" @input="mediaMessage=''">
+    <label>调用端访问地址<input type="url" :disabled="mediaSaving" :placeholder="platform.media_defaults.public_base_url"
+      :value="mediaValue('public_base_url')" @input="mediaDraft.public_base_url=$event.target.value"></label>
+    <label>节点上传地址<input type="url" :disabled="mediaSaving" :placeholder="platform.media_defaults.upload_base_url || mediaValue('public_base_url') || platform.media_defaults.public_base_url"
+      :value="mediaValue('upload_base_url')" @input="mediaDraft.upload_base_url=$event.target.value"></label>
+    <label>视频保留天数<input type="number" min="0" max="2147483647" step="1" :disabled="mediaSaving" :placeholder="String(platform.media_defaults.video_retention_days)"
+      :value="mediaValue('video_retention_days')" @input="mediaDraft.video_retention_days=$event.target.value"></label>
+    <button class="primary" :disabled="mediaSaving || !Object.keys(mediaDraft).length">保存媒体设置</button>
+  </form>
+  <small>留空使用框内提示的默认值。地址用于新任务。保留天数也适用于已归档的视频，超过期限会自动删除，0 表示长期保留。</small>
+  <p v-if="mediaMessage" role="status">{{mediaMessage}}</p>
+</section>
 <section><h2>调用方用户</h2><form class="keyform" @submit.prevent="addUser"><label>用户名<input required maxlength="96" v-model.trim="newUser"></label><button class="primary">创建用户</button></form>
 <div class="line" v-for="u in platform.users" :key="u.id"><b>{{u.name}}</b><div><button @click="renameUser(u)">改名</button><button @click="deleteUser(u)">删除</button><button @click="platformAction('/users/'+u.id,'PUT',{name:u.name,enabled:!u.enabled})">{{u.enabled?'停用用户':'启用用户'}}</button></div></div></section>
 <section><h2>密钥权限</h2><table><thead><tr><th>密钥</th><th>所属用户</th><th>状态</th><th>操作</th></tr></thead>

@@ -11,6 +11,7 @@ import admin_media
 import task_inspection
 import gateway
 import model_catalog
+import media_settings
 from db import db, event
 
 router = APIRouter(prefix="/admin/platform")
@@ -56,7 +57,8 @@ def overview(offset: Annotated[int, Query(ge=0)] = 0):
         for node in legacy:
             node["profiles"] = json.loads(node["profiles"]) if node["profiles"] else [model_catalog.LEGACY]
         return dict(users=users, keys=keys, models=models, legacy_nodes=legacy, profiles=model_catalog.available(c),
-                    calls=calls, callbacks=callbacks, max_inflight=max_inflight(c))
+                    calls=calls, callbacks=callbacks, max_inflight=max_inflight(c),
+                    media_settings=media_settings.overrides(c), media_defaults=media_settings.defaults())
 
 
 @router.post("/users")
@@ -109,6 +111,17 @@ def update_model(model: gateway.ModelID, switch: Switch):
 def update_settings(settings: Settings):
     with db(True) as c:
         c.execute("INSERT OR REPLACE INTO platform_settings VALUES('max_inflight',?)", (settings.max_inflight,))
+    return {"ok":True}
+
+
+@router.put("/media-settings")
+def update_media_settings(settings: media_settings.MediaSettings):
+    with db(True) as c:
+        for name, value in settings.model_dump(exclude_unset=True).items():
+            if value is None:
+                c.execute("DELETE FROM platform_settings WHERE name=?", (name,))
+            else:
+                c.execute("INSERT OR REPLACE INTO platform_settings(name,value) VALUES(?,?)", (name,value))
     return {"ok":True}
 
 

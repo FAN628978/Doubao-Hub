@@ -24,6 +24,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile
 
 import result_storage
+import media_settings
 import gateway
 import model_catalog
 import input_media
@@ -101,7 +102,8 @@ async def upload_asset(request: Request, owner: int = Depends(caller)):
     with db(True) as c:
         gateway.active_policy(c, owner)
         c.execute("INSERT INTO uploaded_assets VALUES(?,?,?,?,?)", (asset, owner, mime, data, int(time.time())))
-    return {"id":asset,"url": public_base()+"/platform/v1/assets/"+asset, "mime_type":mime, "bytes":len(data)}
+        base = media_settings.effective(c)["public_base_url"]
+    return {"id":asset,"url": base+"/platform/v1/assets/"+asset, "mime_type":mime, "bytes":len(data)}
 
 
 @router.get("/platform/v1/assets/{asset}")
@@ -264,16 +266,6 @@ def worker_input(task_id: str, seq: int, signature: str):
         return Response(asset["body"],media_type=asset["mime"], headers={"Cache-Control":"private, no-store"})
 
 
-def public_base():
-    base = os.getenv("HUB_SEEDANCE_BASE_URL")
-    if base:
-        return base.rstrip("/")
-    host = os.getenv("HUB_HOST", "127.0.0.1")
-    host = {"*": "127.0.0.1", "0.0.0.0": "127.0.0.1", "::": "::1"}.get(host, host)
-    authority = f"[{host}]" if ":" in host else host
-    return f"http://{authority}:{os.getenv('HUB_PORT', '8771')}"
-
-
 def replay_submission(c, owner, key, fingerprint):
     row = c.execute("""SELECT t.id,b.request_hash FROM billing_jobs b JOIN seedance_tasks t ON t.job=b.job
                        WHERE b.account=? AND b.request_key=?""", (owner, key)).fetchone()
@@ -304,7 +296,8 @@ def create(body: Creation, owner: int = Depends(caller),
         model_catalog.validate(c, needs)
         if not gateway.allowed(gateway.active_policy(c, owner), body.model):
             raise HTTPException(403, "密钥没有此模型的使用权限")
-    base = public_base()
+        settings = media_settings.effective(c)
+    base = settings["public_base_url"]
     sources = list(media_sources(body))
     for _, kind, source in sources:
         asset = input_media.asset_id(source, base)
@@ -319,7 +312,7 @@ def create(body: Creation, owner: int = Depends(caller),
             parse_url(source)
     number = task_number()
     jid, task_id = "job_" + number, "cgt-" + number
-    node_base = os.getenv("HUB_SEEDANCE_UPLOAD_BASE_URL", base).rstrip("/")
+    node_base = settings["upload_base_url"]
     fields = dict(**needs, prompt=prompt, task_name=prompt[:160], submit_mode="auto", auto_start=True,
                   result_push_url=node_base + "/worker/results/" + number,
                   result_push_token=secrets.token_urlsafe(32))
@@ -602,7 +595,7 @@ def maintain_tasks():
     with db() as c:
         expired = list(c.execute("""SELECT job FROM seedance_tasks WHERE status IN ('queued','running')
                                     AND created+expires_after<=? LIMIT 100""", (now,)))
-        retention = int(os.getenv("HUB_VIDEO_RETENTION_DAYS", "0"))
+        retention = int(media_settings.effective(c)["video_retention_days"])
         obsolete = list(c.execute("""SELECT t.id,v.backend,v.object_key FROM seedance_tasks t
                                      LEFT JOIN video_results v ON v.task=t.id WHERE status='succeeded' AND media_removed=0
                                      AND (hidden OR (? > 0 AND updated<=?)) LIMIT 100""",

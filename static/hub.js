@@ -6,7 +6,8 @@ export function dashboardOptions({ request, resource }) {
       queue:{items:[],counts:{},total:0,nodes:[],callers:[],auto_dispatch:false},queueLoading:false,
       queueStates:{queued:'排队中',running:'执行中',succeeded:'已完成',failed:'失败',cancelled:'已取消',expired:'已过期'},
       qStatus:'',qCaller:'',qNode:'',qSearch:'',qSize:25,qPage:1,searchTimer:null,menuStyle:{},noteId:null,
-      rowNotes:{},downloadBusy:{},cancelId:null,moreJob:null,detailJob:null,detailTab:0,detailPlay:0,platform:null,editNode:'',nodeProfiles:'',policy:null,policyModels:'',newUser:'',platformMessage:'',inflight:null,creditDelta:null,creditNote:'',creditRetry:null,creditBusy:false,creditMessage:'',timer:null}),
+      rowNotes:{},downloadBusy:{},cancelId:null,moreJob:null,detailJob:null,detailTab:0,detailPlay:0,platform:null,editNode:'',nodeProfiles:'',policy:null,policyModels:'',newUser:'',platformMessage:'',inflight:null,creditDelta:null,creditNote:'',creditRetry:null,creditBusy:false,creditMessage:'',timer:null,
+      mediaDraft:{},mediaSaving:false,mediaMessage:''}),
     computed:{
       nodeLabels(){
         const entries = new Map(Object.entries(this.s.past_node_names || {}))
@@ -311,6 +312,19 @@ export function dashboardOptions({ request, resource }) {
           await this.api('/admin/jobs/'+encodeURIComponent(j.id)+'/cancel','POST')
           return '取消请求已确认。'
         },j.id,'正在等待取消确认…')
+      },
+      mediaValue(name){return this.mediaDraft[name] ?? this.platform.media_settings[name] ?? ''},
+      async saveMediaSettings(){
+        this.mediaSaving=true
+        try{
+          const changes=Object.fromEntries(Object.entries(this.mediaDraft).map(([key,value])=>[key,value.trim()||null]))
+          await this.api('/admin/platform/media-settings','PUT',changes)
+          Object.assign(this.platform.media_settings,changes)
+          this.mediaDraft={}
+          this.mediaMessage='设置已保存'
+          await this.refresh()
+        }catch(e){this.mediaMessage=e.message}
+        finally{this.mediaSaving=false}
       },
       async platformAction(path,method,data){
         try{await this.api('/admin/platform'+path,method,data);this.platformMessage='已保存';await this.refresh();return true}

@@ -43,7 +43,9 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1 -HubUrl http://192.168.1.
 
 在管理台「API 管理」签发调用方密钥，将方舟 SDK 的 `base_url` 设为 `http://127.0.0.1:8771/api/v3`、`api_key` 设为该密钥。视频由已审批的 Windows 节点生成。调用方可轮询任务，或使用 `callback_url` 接收状态 JSON，并从 `content.video_url` 下载 MP4。[请求示例与支持的参数](API.md#seedance)
 
-跨机部署时，在 `hub.env` 设置 `HUB_SEEDANCE_BASE_URL` 为调用方可访问的 Hub 根地址。节点默认向同一地址上传，若使用独立的内网地址，可设置 `HUB_SEEDANCE_UPLOAD_BASE_URL`。两个配置值均填写根地址，不加 `/api/v3`。反向代理需转发调用路径 `/api/v3/`、平台路径 `/platform/v1/`，以及节点上传路径 `POST /worker/results/{编号}`。新配置重启后用于新任务。默认将 Seedance 视频持久化到 `HUB_DATA/seedance-videos/`。签名链接有效期为成功后 24 小时，调用方也可以凭原密钥下载归档。
+在管理台「平台设置 → 媒体设置」填写调用方可访问的 Hub 根地址，例如 `http://topnpu.cn:8771`。节点默认向同一地址上传，也可以单独填写节点上传地址。地址保存后用于新任务。清空对应字段并保存，可恢复部署默认值（`HUB_SEEDANCE_BASE_URL`、`HUB_SEEDANCE_UPLOAD_BASE_URL`）。反向代理需转发调用路径 `/api/v3/`、平台路径 `/platform/v1/`，以及节点上传路径 `POST /worker/results/{编号}`。
+
+视频默认保存在 `HUB_DATA/seedance-videos/`。媒体设置中的保留天数也适用于已有视频，0 表示长期保留，留空使用 `HUB_VIDEO_RETENTION_DAYS`。签名链接有效期为成功后 24 小时，调用方也可以凭原密钥下载保留期内的归档。
 
 ## 在管理台查看任务与视频
 

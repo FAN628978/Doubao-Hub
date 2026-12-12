@@ -1,4 +1,4 @@
-import { dashboardOptions } from './hub.js?v=queue2'
+import { dashboardOptions } from './hub.js?v=media-settings'
 
 import { taskDetail } from './task-detail.js?v=queue2'
 
