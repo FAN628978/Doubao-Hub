@@ -1,0 +1,43 @@
+services:
+  hub:
+    build: .
+    restart: unless-stopped
+    env_file:
+      - path: hub.env
+        required: false
+    environment:
+      HUB_DATA: /data
+      HUB_HOST: 0.0.0.0
+      HUB_PORT: 8771
+      HUB_NODE_NETWORKS: 172.29.87.3/32
+    volumes:
+      - hub-data:/data
+    ports:
+      - "127.0.0.1:${HUB_ADMIN_PORT:-8771}:8771"
+    networks:
+      - gateway
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8771/health',timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+  nginx:
+    image: nginx:alpine
+    restart: unless-stopped
+    depends_on:
+      hub:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${HUB_GATEWAY_PORT:-8080}:8080"
+    volumes:
+      - ./deploy/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    networks:
+      gateway:
+        ipv4_address: 172.29.87.3
+networks:
+  gateway:
+    ipam:
+      config:
+        - subnet: 172.29.87.0/28
+volumes:
+  hub-data:

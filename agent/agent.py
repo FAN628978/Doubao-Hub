@@ -6,7 +6,6 @@ import json
 import logging
 from logging.handlers import RotatingFileHandler
 import os
-import re
 import secrets
 import socket
 import ssl
@@ -34,20 +33,6 @@ def manager_url():
 def config_hub_url(config):
     return config.get("hub_url", config.get("hub", ""))
 
-
-def callback_digest(url, token):
-    return hashlib.sha256((url + "\0" + (token or "")).encode("utf-8")).hexdigest()
-
-
-def callback_headers(token):
-    return {"X-Doubao-Push-Token":token} if token else {}
-
-
-def validate_callback(url):
-    address, sep, query = url.partition("?")
-    if sep and not re.fullmatch(r"h3_execution=[0-9]+", query):
-        raise ValueError("回传执行版本无效")
-    hub_url(address)
 
 LOG = logging.getLogger("hub-agent")
 
@@ -153,6 +138,7 @@ class Agent:
 
     async def heartbeat(self):
         accounts, limit, busy, accepting = [], 0, 0, False
+        models = None
         try:
             raw, caps, settings, stats = await asyncio.gather(*(
                 self.request(self.local,"GET",path) for path in
@@ -163,13 +149,14 @@ class Agent:
                 accounts.append(dict(identity=hashlib.sha256(identity.encode()).hexdigest() if identity else "",
                                      doubao_id=identity, id=a["id"], name=a["name"], paused=bool(a["paused"] or q.get("manually_exhausted")),
                                      remaining=q["remaining_seconds"], limit=q["daily_limit_seconds"]))
+            models = caps.get("seedance_models")
             limit = caps["processing_limit"]
             busy = max(caps["active_processing"],stats["processing_running"]) + stats["pending"]
             accepting = settings["accepting_tasks"] and self.auto_accept and not self.observe_only
         except (httpx.HTTPError, ValueError, KeyError) as exc:
             LOG.warning("本机管理工具暂不可用 (%s)", type(exc).__name__)
         response = await self.request(self.hub,"POST","/agent/heartbeat",json=dict(instance=self.instance,
-            name=self.name,capacity=limit,busy=busy,accepting=accepting,accounts=accounts))
+            name=self.name,capacity=limit,busy=busy,accepting=accepting,accounts=accounts,models=models))
         self.last_heartbeat = time.time()
         self.center_paused = bool(response["paused"])
         return accepting and not self.center_paused
@@ -204,26 +191,32 @@ class Agent:
 
     async def create(self, jid, payload):
         form = payload["fields"]
-        self.put("callback:"+jid,callback_digest(form["result_push_url"],form.get("result_push_token")))
         files = []
         for asset in payload["assets"]:
             res = await self.hub.get(f"/agent/jobs/{jid}/assets/{asset['seq']}")
             res.raise_for_status()
             ext = asset["mime"].split("/")[-1]
-            files.append((asset["field"],(f"image-{asset['seq']}.{ext}",res.content,asset["mime"])))
+            files.append((asset["field"],(f"asset-{asset['seq']}.{ext}",res.content,asset["mime"])))
         self.put("submit:"+jid,"sending")
         try:
             res = await self.local.post("/api/v1/videos",data=form,files=files or None,timeout=180)
         except httpx.ConnectError:
             self.put("submit:"+jid,None)
             raise
-        if res.status_code == 503:
+        if res.status_code in (400,413,415,422):
+            failure = {"status":"failed", "error_code":"UnsupportedExecutionRequest",
+                       "error_message":f"本机执行端拒绝任务参数 (HTTP {res.status_code})"}
+            self.put("rejection:"+jid, failure)
+            await self.report(jid,**failure)
+            return False
+        if res.status_code in (429,503):
             # Local task-acceptance rejection occurs before persistence.
             self.put("submit:"+jid,None)
         res.raise_for_status()
         if res.json()["job_id"] != jid:
             raise ValueError("执行端返回的任务标识不匹配")
         self.put("submit:"+jid,"accepted")
+        return True
 
     async def delivery(self,jid,path,web,status):
         if not self.auto_return or status != "downloaded" or not web.get("result_push_url") or web.get("result_pushed_at"):
@@ -248,36 +241,6 @@ class Agent:
             self.put(guard,{"pending":tries,"after":time.time()+30})
             res.raise_for_status()
 
-    async def terminal_notice(self,jid,path,web):
-        code = web.get("error_code")
-        if code not in ("USER_CANCELED","MANUAL_CONFIRMED_FAILED") or web.get("delivery_state") == "delivered":
-            return
-        k = "notice:"+jid
-        old = self.get(k,{})
-        if old.get("done"):
-            return "delivered"
-        if old.get("after",0) > time.time():
-            return "failed"
-        attempt = old.get("attempt",0)+1
-        self.put(k,{"attempt":attempt,"after":time.time()+min(900,30*2**min(attempt-1,5))})
-        if code == "USER_CANCELED":
-            # The local cancel endpoint retries its stored H3 notification on repeated calls.
-            reply = await self.request(self.local,"POST",path+"/cancel?confirm_cancel=true")
-            if reply["web"].get("delivery_state") != "delivered":
-                return "failed"
-        else:
-            p = await self.request(self.hub,"GET",f"/agent/jobs/{jid}")
-            f = p["fields"]
-            validate_callback(f["result_push_url"])
-            # Use a separate client so the manager's API key never goes to the callback.
-            target = f["result_push_url"]
-            async with httpx.AsyncClient(trust_env=False, timeout=20, verify=service_tls()) as callback:
-                resp = await callback.post(target,headers=callback_headers(f.get("result_push_token")),
-                    data={"status":"failed","error_code":code,"error_message":"操作者已确认任务失败"})
-                resp.raise_for_status()
-        self.put(k,{"done":True})
-        return "delivered"
-
     async def report(self,jid,**values):
         await self.request(self.hub,"POST",f"/agent/jobs/{jid}/report",json=values)
 
@@ -285,6 +248,10 @@ class Agent:
         jid = item["id"]
         path = "/api/v1/videos/generations/" + jid
         async with self.job_slots:
+            rejection = self.get("rejection:"+jid)
+            if rejection:
+                await self.report(jid,**rejection)
+                return
             res = await self.local.get(path)
             marker = self.get("submit:"+jid)
             previous = json.loads(item["snapshot"])
@@ -300,18 +267,17 @@ class Agent:
                     return
                 payload = await self.request(self.hub,"GET",f"/agent/jobs/{jid}")
                 self.put("idem:"+jid,payload["fields"]["idempotency_key"])
-                await self.create(jid,payload)
+                if not await self.create(jid,payload):
+                    return
                 res = await self.local.get(path)
             res.raise_for_status()
             local = res.json()
             web = local["web"]
             idem = self.get("idem:"+jid)
-            if not idem or not self.get("callback:"+jid):
+            if not idem:
                 payload = await self.request(self.hub,"GET",f"/agent/jobs/{jid}")
                 idem = payload["fields"]["idempotency_key"]
                 if web.get("idempotency_key") == idem:
-                    f = payload["fields"]
-                    self.put("callback:"+jid,callback_digest(f["result_push_url"],f.get("result_push_token")))
                     self.put("idem:"+jid,idem)
             if web.get("idempotency_key") != idem:
                 await self.report(jid,status="needs_review",error_code="LOCAL_ID_CONFLICT",
@@ -321,8 +287,6 @@ class Agent:
                 self.put("submit:"+jid,"accepted")
             status = "failed" if local["status"] == "stopped" else local["status"]
             delivery_state = web.get("delivery_state") or ""
-            if status == "failed":
-                delivery_state = await self.terminal_notice(jid,path,web) or delivery_state
             await self.report(jid,status=status,accepted=True,submit_mode=web.get("submit_mode") or "",
                 error_code=web.get("error_code") or "", error_message=(local.get("error_message") or "")[:500],
                 account_id=local.get("account_id") or "", delivery_state=delivery_state,

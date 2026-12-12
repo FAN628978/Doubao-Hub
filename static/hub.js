@@ -1,8 +1,8 @@
 const labels = { queued:'排队中',ready:'待处理',opening:'打开网页',configuring:'配置中',uploading:'上传素材',submitting:'提交中',confirming:'确认中',generating:'生成中',downloading:'下载中',awaiting_manual_send:'待人工发送',needs_review:'待复查',downloaded:'已归档',failed:'失败',delivered:'已回传',pending:'回传中',not_requested:'未请求',waiting:'等待回传' }
 export function dashboardOptions({ request, resource }) {
   return {
-    data:()=>({pages:['运行总览','电脑节点','全局账号池','任务队列','负载均衡','API 管理','视频回传','运行日志','时长清单'],icons:['◈','▣','◎','≡','⇄','⌘','⇧','▤','◷'],page:'运行总览',durationDay:new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Shanghai'}).format(new Date()),durationNode:'',durationReport:null,ready:false,err:'',s:{nodes:[],jobs:[],keys:[],logs:[],counts:{}},updated:'',filter:'',accountNode:'',duplicatesOnly:false,nodeFeedback:'',queueFeedback:'',selected:[],working:false,editingNode:'',priority:0,refreshId:0,offset:0,keyName:'',issued:'',billingId:null,billingReport:null,billingOffset:0,
-      creditDelta:null,creditNote:'',creditRetry:null,creditBusy:false,creditMessage:'',timer:null}),
+    data:()=>({pages:['运行总览','电脑节点','全局账号池','任务队列','负载均衡','API 管理','运行日志','时长清单','平台设置'],icons:['◈','▣','◎','≡','⇄','⌘','▤','◷','⚙'],page:'运行总览',durationDay:new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Shanghai'}).format(new Date()),durationNode:'',durationReport:null,ready:false,err:'',s:{nodes:[],jobs:[],keys:[],logs:[],counts:{}},updated:'',filter:'',accountNode:'',duplicatesOnly:false,nodeFeedback:'',queueFeedback:'',selected:[],working:false,editingNode:'',priority:0,refreshId:0,offset:0,keyName:'',issued:'',billingId:null,billingReport:null,billingOffset:0,
+      platform:null,editNode:'',nodeProfiles:'',policy:null,policyModels:'',newUser:'',platformMessage:'',inflight:null,creditDelta:null,creditNote:'',creditRetry:null,creditBusy:false,creditMessage:'',timer:null}),
     computed:{
       nodeLabels(){
         const entries = new Map(Object.entries(this.s.past_node_names || {}))
@@ -36,14 +36,14 @@ export function dashboardOptions({ request, resource }) {
       matches(...items){return items.some(x=>String(x||'').toLowerCase().includes(this.filter.toLowerCase()))},
       fmt(t){return t?new Date(t*1000).toLocaleString('zh-CN',{hour12:false}):'—'},
       label(x){return labels[x]||x},nodeState(n){return !n.online?'离线':n.paused?'中心暂停':!n.capacity?'管理工具离线':!n.accepting?'本机暂停':'接单中'},
-      go(p,accountNode=''){this.page=p;this.billingId=null;this.billingReport=null;this.durationReport=null;this.durationNode=p===this.pages[8]?accountNode:'';this.selected=[];this.editingNode='';this.queueFeedback='';this.accountNode=p===this.pages[2]?accountNode:'';this.duplicatesOnly=false;this.nodeFeedback='';this.filter='';this.issued='';this.offset=0;this.refresh()},
+      go(p,accountNode=''){this.page=p;this.billingId=null;this.billingReport=null;this.durationReport=null;this.durationNode=p===this.pages[7]?accountNode:'';this.selected=[];this.editingNode='';this.queueFeedback='';this.accountNode=p===this.pages[2]?accountNode:'';this.duplicatesOnly=false;this.nodeFeedback='';this.filter='';this.issued='';this.offset=0;this.refresh()},
       async openResource(path,filename){
         try{await resource(path,filename)}catch(e){this.err=e.message}
       },
       api: request,
       openNodeDurations(node){
         this.durationDay=this.s.report_day
-        this.go(this.pages[8],node)
+        this.go(this.pages[7],node)
       },
       durationPath(){
         const params=new URLSearchParams({day:this.durationDay})
@@ -55,6 +55,13 @@ export function dashboardOptions({ request, resource }) {
       confirmedTime(t){return new Date(t*1000).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false})},
       async refresh(){const id=++this.refreshId;try{
         if(this.page===this.pages[8]){
+          const data=await this.api('/admin/platform?offset='+this.offset)
+          if(id!==this.refreshId)return
+          this.platform=data
+          if(this.inflight===null)this.inflight=data.max_inflight
+          this.err='';this.updated=new Date().toLocaleTimeString('zh-CN');return
+        }
+        if(this.page===this.pages[7]){
           if(this.durationDay){
             const report=await this.api(this.durationPath()+'&offset='+this.offset)
             if(id!==this.refreshId)return
@@ -153,6 +160,41 @@ export function dashboardOptions({ request, resource }) {
           await this.api('/admin/jobs/'+encodeURIComponent(j.id)+'/cancel','POST')
           return '节点或调度中心已确认取消请求。'
         })
+      },
+      async platformAction(path,method,data){
+        try{await this.api('/admin/platform'+path,method,data);this.platformMessage='已保存';await this.refresh();return true}
+        catch(e){this.platformMessage=e.message;return false}
+      },
+      async addUser(){
+        if(await this.platformAction('/users','POST',{name:this.newUser}))this.newUser=''
+      },
+      async renameUser(user){
+        const name=prompt('用户名',user.name)?.trim()
+        if(name)await this.platformAction('/users/'+user.id,'PUT',{name,enabled:Boolean(user.enabled)})
+      },
+      deleteUser(user){
+        if(confirm('删除用户「'+user.name+'」并禁用其密钥？'))return this.platformAction('/users/'+user.id,'DELETE')
+      },
+      editNodeModels(node){
+        this.editNode=node.id;this.nodeProfiles=JSON.stringify(node.profiles,null,2)
+      },
+      async saveNodeModels(){
+        try{
+          const profiles=JSON.parse(this.nodeProfiles)
+          if(await this.platformAction('/nodes/'+encodeURIComponent(this.editNode)+'/legacy-models','PUT',profiles))this.editNode=''
+        }catch(e){this.platformMessage=e.message}
+      },
+      editPolicy(key){
+        this.policy={...key}
+        this.policyModels=key.models===null?'*':key.models.join(', ')
+        this.platformMessage=''
+      },
+      async savePolicy(){
+        const {id,name,...policy}=this.policy
+        policy.enabled=Boolean(policy.enabled)
+        policy.models=this.policyModels.trim()==='*'?null:this.policyModels.split(',').map(s=>s.trim()).filter(Boolean)
+        policy.expires_at=policy.expires_at||null
+        if(await this.platformAction('/keys/'+id,'PUT',policy))this.policy=null
       },
       async issueKey(){try{const r=await this.api('/admin/keys','POST',{name:this.keyName,role:'client'});this.issued=r.key;this.keyName='';await this.refresh()}catch(e){this.err=e.message}},
       async revoke(k){if(!confirm('撤销 '+this.keyLabel(k)+' 的访问密钥？'))return;try{await this.api('/admin/keys/'+k.role+'/'+encodeURIComponent(k.name),'DELETE');await this.refresh()}catch(e){this.err=e.message}}

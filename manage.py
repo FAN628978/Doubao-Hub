@@ -18,11 +18,16 @@ def main():
     parser = argparse.ArgumentParser()
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("admin-token", help="Generate or replace the local administrator token")
+    commands.add_parser("migrate", help="Apply idempotent database migrations")
     command = commands.add_parser("client", help="Issue an API caller key")
     command.add_argument("name")
     command.add_argument("--import-key", action="store_true")
     command.add_argument("--url", default="http://127.0.0.1:8771")
     args = parser.parse_args()
+    if args.command == "migrate":
+        init()
+        print("数据库迁移已完成")
+        return
     if args.command == "admin-token":
         print(rotate_admin_token())
         return

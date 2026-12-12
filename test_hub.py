@@ -1,3 +1,6 @@
+import base64
+from pathlib import Path
+from urllib.parse import urlsplit
 import asyncio
 import csv
 from datetime import datetime
@@ -13,11 +16,19 @@ from PIL import Image
 from agent.agent import Agent
 from db import db, digest, init
 from hub import app
+from seedance import TASKS
 
 
-def fields(i=1):
-    return {"job_id":f"job_{i}","prompt":"纸船","idempotency_key":f"h3-video-task-{i}",
-            "result_push_token":"x"*32,"result_push_url":f"http://127.0.0.1:6001/api/v1/doubao-results/{i}"}
+def submit_task(http, client, i=1, **options):
+    body = {"model":"doubao-seedance-2-0-260128","duration":5,"content":[{"type":"text","text":"纸船"}],**options}
+    return http.post(TASKS, headers={**client,"Idempotency-Key":f"test-{i}"}, json=body)
+
+
+def upload_result(http, node, jid):
+    fields = http.get("/agent/jobs/"+jid,headers=node).raise_for_status().json()["fields"]
+    video = (Path(__file__).parent / "tests/fixtures/sample.mp4").read_bytes()
+    return http.post(urlsplit(fields["result_push_url"]).path, headers={"X-Hub-Result-Token":fields["result_push_token"]},
+                     files={"file":("result.mp4",video)}).raise_for_status()
 
 
 def beat(http,key,n):
@@ -58,7 +69,7 @@ def test_node_video_seconds_require_confirmed_video_delivery(api):
     beat(http, b, "b")
 
     def bind(i, duration, key, node):
-        http.post("/api/v1/videos", headers=client, data={**fields(i), "duration":duration}).raise_for_status()
+        submit_task(http,client,i,duration=duration).raise_for_status()
         jid = f"job_{i}"
         http.put(f"/admin/jobs/{jid}/target", headers=admin, json={"node":node}).raise_for_status()
         assert http.post("/agent/claim", headers=key).json()["job_id"] == jid
@@ -72,20 +83,22 @@ def test_node_video_seconds_require_confirmed_video_delivery(api):
         nodes = http.get("/admin/state?offset=100", headers=admin).json()["nodes"]
         return {n["id"]: n["delivered_video_seconds"] for n in nodes}
 
-    bind(1, 8, a, "a")
+    bind(1, 5, a, "a")
     bind(2, 5, b, "b")
     report(2, b, "failed", "delivered")
     for delivery in ("", "pending", "failed"):
         report(1, a, "downloaded", delivery)
         assert seconds() == {"a":0, "b":0}
     report(1, a, "downloaded", "delivered")
-    report(1, a, "downloaded", "delivered")
-    bind(3, 4, a, "a")
-    report(3, a, "downloaded", "delivered")
-    bind(4, 6, b, "b")
-    report(4, b, "downloaded", "delivered")
+    assert seconds() == {"a":0,"b":0}
+    upload_result(http,a,"job_1")
+    upload_result(http,a,"job_1")
+    bind(3, 5, a, "a")
+    upload_result(http,a,"job_3")
+    bind(4, 5, b, "b")
+    upload_result(http,b,"job_4")
     report(1, a, "downloaded", "pending")
-    assert seconds() == {"a":12, "b":6}
+    assert seconds() == {"a":10, "b":5}
 
     # Recreate the pre-upgrade schema with a late pending report in its history.
     with db(True) as c:
@@ -97,9 +110,9 @@ def test_node_video_seconds_require_confirmed_video_delivery(api):
         c.execute("INSERT INTO events(t,category,subject,message) VALUES(200000,'状态','job_1','downloaded / delivered')")
     init()
     init()
-    assert seconds() == {"a":12, "b":6}
+    assert seconds() == {"a":10, "b":5}
     result = http.get("/admin/video-durations?day=1970-01-02", headers=admin).json()
-    assert result["seconds"] == 18 and result["count"] == 3
+    assert result["seconds"] == 15 and result["count"] == 3
     assert all(row["video_delivered_at"] == 100000 for row in result["rows"])
 
 
@@ -145,22 +158,23 @@ def test_daily_video_export_includes_all_pages_and_uses_beijing_midnight(api, mo
 def test_concurrent_idempotency_and_access(api):
     http,admin,client,agents=api
     with ThreadPoolExecutor(8) as ex:
-        rows=list(ex.map(lambda _:http.post("/api/v1/videos",headers=client,data=fields()),range(12)))
-    assert all(r.status_code==202 and r.json()["job_id"]=="job_1" for r in rows)
-    assert http.post("/api/v1/videos",headers=client,data={**fields(),"prompt":"不同参数"}).status_code==409
-    assert http.post("/api/v1/videos",headers=client,data={**fields(),"result_push_url":"http://other.invalid/h3"}).status_code==422
+        rows=list(ex.map(lambda _:submit_task(http,client), range(12)))
+    ids = {r.raise_for_status().json()["id"] for r in rows}
+    assert len(ids)==1
+    tid, = ids
+    assert submit_task(http,client,duration=6).status_code==409
     assert http.get("/admin/state",headers=agents[0]).status_code==401
     state=http.get("/admin/state",headers=admin).json()
     assert state["counts"]=={"queued":1} and "result_push_token" not in json.dumps(state)
-    assert http.get("/agent/jobs/job_1",headers=agents[0]).status_code==404
-    assert http.post("/api/v1/videos/generations/job_1/cancel?confirm_cancel=true",headers=client).is_success
-    assert http.get("/api/v1/videos/job_1",headers=client).json()["error_code"]=="USER_CANCELED"
+    assert http.get("/agent/jobs/"+state["jobs"][0]["id"],headers=agents[0]).status_code==404
+    http.delete(TASKS+"/"+tid,headers=client).raise_for_status()
+    assert http.get(TASKS+"/"+tid,headers=client).json()["status"]=="cancelled"
 
 
 def test_lease_pause_offline_and_restart(api):
     http,admin,client,(a,b)=api
     beat(http,a,"a"); beat(http,b,"b")
-    http.post("/api/v1/videos",headers=client,data=fields())
+    submit_task(http,client)
     claim=lambda k:http.post("/agent/claim",headers=k).json()["job_id"]
     assert claim(a)=="job_1"
     http.put("/admin/nodes/a/pause?paused=true",headers=admin)
@@ -258,9 +272,15 @@ def test_two_real_agent_loops_against_simulated_managers(fresh_api,tmp_path):
                 await connect_agent(http,admin,a,k)
             img=io.BytesIO(); Image.new("RGB",(128,128)).save(img,format="PNG")
             for i in (1,2):
-                r=http.post("/api/v1/videos",headers=client,data={**fields(i),"mode":"reference_images"},
-                    files=[("reference",("one.png",img.getvalue(),"image/png"))])
-                assert r.status_code==202,r.text
+                source = "data:image/png;base64,"+base64.b64encode(img.getvalue()).decode()
+                submit_task(http,client,i,content=[{"type":"image_url","image_url":{"url":source},
+                                                  "role":"reference_image"}]).raise_for_status()
+            deadline = time.monotonic()+6
+            while time.monotonic()<deadline:
+                with db() as c:
+                    if c.execute("SELECT count(*) FROM assets").fetchone()[0]==2:
+                        break
+                await asyncio.sleep(.05)
             async def tick():
                 for a in agents:
                     await a.tick()
@@ -274,8 +294,14 @@ def test_two_real_agent_loops_against_simulated_managers(fresh_api,tmp_path):
             agents[0]=Agent(first.hub,first.local,tmp_path/"0.sqlite3","0")
             await tick()
             assert managers[0].created==1
+            del managers[1].jobs["job_2"]
+            await tick()
+            state=http.get("/admin/state",headers=admin).json()
+            assert next(j for j in state["jobs"] if j["id"]=="job_2")["snapshot"]["error_code"]=="LOCAL_JOB_UNCONFIRMED"
+            assert managers[1].created==1
+            managers[1].jobs["job_2"]={"status":"queued","web":{"idempotency_key":agents[1].get("idem:job_2")}}
             async def cancel():
-                return await asyncio.to_thread(http.post,"/api/v1/videos/generations/job_2/cancel?confirm_cancel=true",headers=client)
+                return await asyncio.to_thread(http.post,"/admin/jobs/job_2/cancel",headers=admin)
             pending=asyncio.create_task(cancel())
             await asyncio.sleep(.12)
             await tick()
@@ -285,12 +311,9 @@ def test_two_real_agent_loops_against_simulated_managers(fresh_api,tmp_path):
             j["web"].update(delivery_state="failed",delivery_attempts=1)
             await tick(); await tick()
             assert managers[0].created==1 and managers[0].pushes==1
-            assert http.get("/api/v1/videos/job_1",headers=client).json()["delivery_state"]=="delivered"
+            assert http.get(TASKS+"/cgt-1",headers=client).json()["status"]=="running"
+            upload_result(http,keys[0],"job_1")
+            assert http.get(TASKS+"/cgt-1",headers=client).json()["status"]=="succeeded"
             assert http.get("/agent/work",headers=keys[0]).json()==[]
-            # An acknowledged but missing local job is marked for inspection and never recreated.
-            del managers[1].jobs["job_2"]
-            await tick()
-            assert http.get("/api/v1/videos/job_2",headers=client).json()["error_code"]=="LOCAL_JOB_UNCONFIRMED"
-            assert managers[1].created==1
     asyncio.run(run())
 

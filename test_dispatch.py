@@ -4,7 +4,7 @@ from fastapi.testclient import TestClient
 
 from db import db
 from hub import app
-from test_hub import beat, fields
+from test_hub import beat, submit_task, upload_result
 
 
 def test_empty_inventory_exception_uses_capacity_until_accounts_are_reported(api, monkeypatch):
@@ -17,13 +17,14 @@ def test_empty_inventory_exception_uses_capacity_until_accounts_are_reported(api
     heartbeat("a", a, [])
     heartbeat("b", b, [])
     for i in (1, 2):
-        http.post("/api/v1/videos", headers=client, data=fields(i)).raise_for_status()
+        submit_task(http,client,i).raise_for_status()
     assert http.post("/agent/claim", headers=a).json()["job_id"] == "job_1"
     http.post("/agent/begin/job_1", headers=a).raise_for_status()
     dispatch = dict(jobs=["job_2"])
     assert not http.post("/admin/dispatch", headers=admin, json=dispatch).json()["dispatched"]
     http.post("/agent/jobs/job_1/report", headers=a, json={
         "status":"downloaded", "delivery_state":"delivered"}).raise_for_status()
+    upload_result(http,a,"job_1")
     heartbeat("a", a, [dict(id="1", name="账号", paused=False, remaining=0, limit=30)])
     assert not http.post("/admin/dispatch", headers=admin, json=dispatch).json()["dispatched"]
     heartbeat("a", a, [])
@@ -37,10 +38,10 @@ def test_switch_preserves_offers_work_and_reports_across_restart(api):
     switch = "/admin/auto-dispatch?enabled=false"
     assert http.put(switch,headers=client).status_code == 401
     assert http.get("/admin/state",headers=admin).json()["auto_dispatch"] is True
-    http.post("/api/v1/videos",headers=client,data=fields()).raise_for_status()
+    submit_task(http,client).raise_for_status()
     assert http.post("/agent/claim",headers=a).json()["job_id"] == "job_1"
     http.put(switch,headers=admin).raise_for_status()
-    http.post("/api/v1/videos",headers=client,data=fields(2)).raise_for_status()
+    submit_task(http,client,2).raise_for_status()
     with TestClient(app) as restarted:
         assert restarted.get("/admin/state",headers=admin).json()["auto_dispatch"] is False
         assert restarted.post("/agent/claim",headers=b).json()["job_id"] is None
@@ -50,7 +51,8 @@ def test_switch_preserves_offers_work_and_reports_across_restart(api):
         assert restarted.get("/agent/work",headers=a).json()[0]["id"] == "job_1"
         restarted.post("/agent/jobs/job_1/report",headers=a,json={
             "status":"downloaded","delivery_state":"delivered"}).raise_for_status()
-        assert restarted.get("/api/v1/videos/job_1",headers=client).json()["delivery_state"] == "delivered"
+        upload_result(restarted,a,"job_1")
+        assert restarted.get("/api/v3/contents/generations/tasks/cgt-1",headers=client).json()["status"] == "succeeded"
         restarted.put("/admin/auto-dispatch?enabled=true",headers=admin).raise_for_status()
         assert restarted.post("/agent/claim",headers=b).json()["job_id"] == "job_2"
 
@@ -61,7 +63,7 @@ def test_pinned_and_targeted_jobs_share_priority_and_batch_capacity(api):
     beat(http,b,"b")
     http.put("/admin/nodes/b/priority",headers=admin,json={"priority":90}).raise_for_status()
     for i in range(1,5):
-        http.post("/api/v1/videos",headers=client,data=fields(i)).raise_for_status()
+        submit_task(http,client,i).raise_for_status()
     assert http.post("/agent/claim",headers=a).json()["job_id"] is None
     http.put("/admin/jobs/job_1/target",headers=admin,json={"node":"a"}).raise_for_status()
     http.put("/admin/jobs/job_3/pin",headers=admin).raise_for_status()
@@ -95,7 +97,7 @@ def test_manual_reservations_account_for_external_load_and_concurrent_retries(ap
     http.post("/agent/heartbeat",headers=a,json=body).raise_for_status()
     ids = [f"job_{i}" for i in range(1,5)]
     for i in range(1,5):
-        http.post("/api/v1/videos",headers=client,data=fields(i)).raise_for_status()
+        submit_task(http,client,i).raise_for_status()
     def dispatch(_):
         return http.post("/admin/dispatch",headers=admin,json={"jobs":ids}).json()["dispatched"]
     with ThreadPoolExecutor(4) as pool:
@@ -112,7 +114,7 @@ def test_manual_reservations_account_for_external_load_and_concurrent_retries(ap
 def test_manual_dispatch_rechecks_availability_before_binding(api):
     http,admin,client,(a,_) = api
     beat(http,a,"a")
-    http.post("/api/v1/videos",headers=client,data=fields()).raise_for_status()
+    submit_task(http,client).raise_for_status()
     http.put("/admin/auto-dispatch?enabled=false",headers=admin).raise_for_status()
     def dispatch():
         return http.post("/admin/dispatch",headers=admin,json={"jobs":["job_1"]}).json()["dispatched"]

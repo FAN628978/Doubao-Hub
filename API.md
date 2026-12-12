@@ -1,19 +1,19 @@
 # 豆包调度中心 API
 
-默认地址 http://127.0.0.1:8771 。在线文档见 /docs，OpenAPI 结构见 /openapi.json。H3 调用方与管理控制台使用各自的授权。可信节点通过 X-Node-Instance 安装实例登记，免填密钥。管理接口使用本实例签发的管理员密钥。
+默认地址 http://127.0.0.1:8771 。在线文档见 /docs，OpenAPI 结构见 /openapi.json。生成接口使用 Seedance JSON 和 Bearer 鉴权。可信节点通过 X-Node-Instance 安装实例登记，免填密钥。管理接口使用本实例签发的管理员密钥。
 
 ## 额度与用量
 
-同一调用方密钥在 Seedance 和 MyH3 共享预付秒数。新旧密钥首次启用计费时从 0 秒开始；后续重启保留余额。升级前的任务继续执行，历史任务不补扣。管理员在「API 管理 → 额度与明细」调整可用秒数并查看每笔记录。
+每把调用方密钥有独立的预付秒数。新旧密钥首次启用计费时从 0 秒开始；后续重启保留余额。升级前的任务继续执行，历史任务不补扣。管理员在「API 管理 → 额度与明细」调整可用秒数并查看每笔记录。
 
 | 操作 | 规则 |
 | --- | --- |
 | 创建任务 | 成功入队与扣费在同一事务中完成。每提交 1 秒视频扣 1 秒，余额不足返回 HTTP 402，Seedance 错误码为 `InsufficientBalance` |
-| 重试或查询 | MyH3 用原幂等键或固定任务编号重试。Seedance 可带 `Idempotency-Key`（最长 128 字符），同一把密钥、同一份请求重复提交返回原 ID；参数冲突返回 409。省略时，每次成功建单独立扣费。查询、回调和下载免费 |
+| 重试或查询 | Seedance 可带 `Idempotency-Key`（最长 128 字符），同一把密钥、同一份请求重复提交返回原 ID；参数冲突返回 409。省略时，每次成功建单独立扣费。查询、回调和下载免费 |
 | 取消 | 管理员通过 Hub 取消，或执行端操作员主动取消，确认后一次性退还原扣秒数。调用方自行取消、任务失败或超时保留扣费 |
 | 撤销密钥 | 保留原账户的流水。同名重新签发使用独立账户和余额 |
 
-调用方用 `Authorization: Bearer <调用方密钥>` 请求 `GET /api/v3/usage`，可见自身 `balance_seconds`（余额）、`calls`（建单数）、`charged_seconds`（累计扣费）、`refunded_seconds`（累计退还）和 `used_seconds`（净用量）。`entries` 包含建单、退还、管理员调整记录，`offset` 分页，每页最多 50 条。该端点为 Hub 扩展。
+调用方用 `Authorization: Bearer <调用方密钥>` 请求 `GET /platform/v1/usage`，可见自身 `balance_seconds`（余额）、`calls`（建单数）、`charged_seconds`（累计扣费）、`refunded_seconds`（累计退还）和 `used_seconds`（净用量）。`entries` 包含建单、退还、管理员调整记录，`offset` 分页，每页最多 50 条。该端点为 Hub 扩展。
 
 管理员从 `GET /admin/state` 的 `keys[].account_id` 获取额度账户编号，使用管理员 Bearer 密钥访问以下接口。
 
@@ -54,54 +54,96 @@ if result.status == "succeeded":
     print(result.content.video_url)
 ```
 
-**输入**　支持文生视频、首帧、首尾帧和 1～9 张参考图。图片通过 `{"type":"image_url","image_url":{"url":"…"},"role":"first_frame"}` 放入 `content`。角色可选 `first_frame`（单图默认）、`last_frame`、`reference_image`。图片支持 HTTP(S) URL 及 PNG/JPEG/WebP 的 Base64 data URL，尺寸和大小限制同 MyH3。纯图片任务使用默认提示词“根据输入图像生成视频”。
+### cURL 快速接入
 
-**参数**　支持 `model`、`content`、`ratio`、`duration`、`callback_url`、`execution_expires_after`、`safety_identifier`。旧式提示词后缀 `--ratio`、`--duration` 也可使用。节点按具体时长调度，省略时使用 5 秒。Seedance 2.0 / 2.5 系列模型 ID 映射到节点模型名称，实际可用版本取决于管理工具。视频/音频参考、固定随机种子、分辨率、水印、音轨控制、智能时长和返回尾帧等需要执行端支持，目前指定这些选项会收到参数错误。错误为 `{"error":{"code":"…","message":"…"}}`。
+将 `HUB_URL` 设为调用方可达的 Hub 根地址，`ARK_API_KEY` 设为管理员签发并充值的调用方密钥。以下示例需要 Bash 和 jq。
 
-**回调和视频下载**　提供 `callback_url` 后，Hub 在 `queued`、`running`、`succeeded`、`failed`、`expired` 状态变化时向该地址 POST JSON。正文与该时刻查询同一任务的响应一致。成功时读取 `content.video_url`，失败时读取 `error.code` 和 `error.message`。接收端返回 HTTP 2xx 确认收到。终态通知发送失败时最多额外重试三次，重启后继续投递。接收端可按任务 ID 和状态去重。取消的任务可查询到 `cancelled`。
+```bash
+export HUB_URL='http://127.0.0.1:8771'
+read -rs -p '调用方密钥 ' ARK_API_KEY
+export ARK_API_KEY
+auth=(-H "Authorization: Bearer $ARK_API_KEY")
+curl -fsS "${auth[@]}" "$HUB_URL/api/v3/models" | jq .
+curl -fsS "${auth[@]}" "$HUB_URL/platform/v1/usage" | jq .balance_seconds
 
-下载链接持有者可直接 GET 视频，有效期 24 小时。跨机部署时，`HUB_SEEDANCE_BASE_URL` 设置为调用方可访问的 Hub 根地址。内网图片或 Webhook 地址需在 `HUB_SEEDANCE_ALLOWED_ORIGINS` 中填写协议、主机和端口，例如 `http://192.168.1.20:8080`。节点回传到 Hub 后即可查询下载，与 Webhook 是否成功独立。
-
-协议参考：[方舟创建视频生成任务](https://console.volcengine.com/ark/region%3Acn-beijing/docs/create-video-generation-task-api)、[查询视频生成任务](https://console.volcengine.com/ark/region%3Acn-beijing/docs/get-video-generation-task-api)。
-
-## MyH3
-
-| 方法 | 路径 | 返回 |
-| --- | --- | --- |
-| GET | /docs | H3 连通性探测。同一调用密钥无效时返回 401 |
-| POST | /api/v1/videos | multipart/form-data。202 表示任务已持久化 |
-| GET | /api/v1/videos/{job_id} | 原任务的生成状态与回传状态 |
-| POST | /api/v1/videos/generations/{job_id}/start | 向原节点传递执行请求 |
-| POST | /api/v1/videos/generations/{job_id}/recall | 原节点从已有关联会话召回结果 |
-| POST | /api/v1/videos/generations/{job_id}/cancel?confirm_cancel=true | 定向取消 |
-| GET | /health | 未认证的 Hub 存活检查 |
-
-**建单字段**
-
-| 字段 | 约定 |
-| --- | --- |
-| prompt | 必填，1～10000 字 |
-| job_id | 可选。H3 首次执行通常传 job_ 加正整数。改派版本由 Hub 分配兼容编号 |
-| idempotency_key | 建议填写，最长 128 字。原样下发本机。H3 传 h3-video-task-{执行标识} |
-| mode | text2video、image2video、first_last_frame、reference_images |
-| reference / first_frame / last_frame | 文生视频无图；首帧一个；首尾帧各一个；参考图为 1～9 个同名 reference 文件，保留顺序 |
-| ratio、duration | 默认 16:9 和 4 秒。时长须在 1～60 秒内 |
-| model、project_name、episode_name、shot_name、task_name | 兼容 H3 字段。实际模型由管理工具决定 |
-| submit_mode、auto_start | 可选。省略时使用原管理工具设置 |
-| result_push_url、result_push_token | MyH3 提交完整 HTTP(S) 回传 URL，可带 h3_execution。公网回传由 MyH3 签发单任务令牌，节点按原地址和令牌回传。 |
-| account_id | 跨电脑调用时留空。本机执行前分配账号 |
-
-素材支持 PNG、JPEG、WEBP，单图最多 15 MiB，宽高均在 128～8192 像素范围内。非法参数返回 422，图片过大返回 413。同幂等键和相同生成参数返回原 job_id；不同生成参数、已占用任务编号，或已绑定节点后替换回传凭据，返回 409。固定任务编号的请求在没有幂等键时也可安全重试；两者均省略表示创建新的独立任务。
-
-```json
-{"job_id":"job_42","status":"queued","status_url":"/api/v1/videos/job_42","delivery_state":"","duration":4}
+tasks="$HUB_URL/api/v3/contents/generations/tasks"
+id=$(curl -fsS "${auth[@]}" -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: paper-boat-01' "$tasks" \
+  -d '{"model":"doubao-seedance-2-0-260128","content":[{"type":"text","text":"纸船顺流而下"}],"duration":5}' | jq -er .id)
+curl -fsS "${auth[@]}" "$tasks/$id" | jq .
+curl -fsS "${auth[@]}" "$tasks?page_num=1&page_size=20&filter.status=queued" | jq .
 ```
 
-轮询字段包括 status、submit_mode、duration、delivery_state。节点上报后还包括 account_id、error_code、error_message、delivery_attempts、delivery_next_retry_at 和 accepted。downloaded 表示管理工具已有本地归档；delivered 表示 H3 已确认回传。H3 当前版本在建单后等待回推，文件接收端为 H3 的 POST /api/v1/doubao-results/{id}，视频字段为 file，凭据为 X-Doubao-Push-Token。Hub 不提供 MP4 拉取接口。
+排队和运行期间可以轮询同一任务。成功后读取 `content.video_url`，或使用 `curl -fL "${auth[@]}" "$HUB_URL/platform/v1/tasks/$id/video" -o output.mp4` 下载自己的归档文件。取消排队任务使用 `curl -X DELETE "${auth[@]}" "$tasks/$id"`。再次删除终态任务会移除调用方对记录和结果的访问。
 
-节点在线时，控制请求等待实际执行结果约 13 秒。未确认返回 504；节点离线时返回 503。已绑定任务的取消会保留至节点重连，H3 收到 2xx 才能据此确认原节点已执行取消。未绑定任务可立即取消。401 表示调用方凭据无效，404 表示找不到任务，409 表示状态冲突或任务未分配。召回和启动发生超时后应先查询原任务。
+### 输入、模型和素材
+
+`GET /api/v3/models` 返回当前密钥有权限使用的模型 ID，包括已登记但暂时离线的执行渠道。调度台「平台设置」显示各渠道的模式、时长和参数。建单时，至少一个渠道须同时支持请求中的所有条件。派发时会再次检查目标节点。旧 Windows 管理工具默认配置为 `doubao-seedance-2-0-260128`，识别文生视频、首帧、首尾帧和多参考图。升级后的本机管理工具可通过处理限额接口的 `seedance_models` 声明更多能力。
+
+| content 类型 | role | 输入约定 |
+| --- | --- | --- |
+| `text` | 省略 | 使用 `text` 字段传提示词 |
+| `image_url` | `first_frame`、`last_frame`、`reference_image` | 单图默认首帧，首尾帧各一张，参考图按传入顺序处理，最多 9 张 |
+| `video_url` | `reference_video` | 全模态渠道支持最多 3 段参考视频 |
+| `audio_url` | `reference_audio` | 全模态渠道支持最多 3 段参考音频，搭配参考图片或视频 |
+
+图片支持 PNG、JPEG、WebP，单图至多 15 MiB。音视频接受可解析的 MP4、MOV、MP3、WAV、M4A，单文件至多 50 MiB；上游模型可以有更严格的限制。单任务素材合计至多 150 MiB，全模态最多 12 个参考项。使用 HTTP(S) URL、带正确 MIME 的 Base64 data URL、预上传返回的 URL 或 `asset://<id>`。远程素材异步准备，网络暂时不可用会重试，内容校验失败可从任务 `error` 查看原因。
+
+```bash
+curl -fsS "${auth[@]}" -F 'file=@frame.png;type=image/png' "$HUB_URL/platform/v1/assets"
+```
+
+上传响应包含 `id`、`url`、`mime_type`、`bytes`。`GET /platform/v1/assets/{id}` 需要原调用密钥。全模态建单示例如下，其中的三个 ID 替换为实际上传返回的值。
+
+```json
+{
+  "model": "doubao-seedance-2-0-260128",
+  "content": [
+    {"type":"text","text":"按参考视频中的运镜展示图中的纸船，并参考环境声"},
+    {"type":"image_url","role":"reference_image","image_url":{"url":"asset://IMAGE_ID"}},
+    {"type":"video_url","role":"reference_video","video_url":{"url":"asset://VIDEO_ID"}},
+    {"type":"audio_url","role":"reference_audio","audio_url":{"url":"asset://AUDIO_ID"}}
+  ],
+  "duration": 5, "ratio": "16:9", "resolution":"720p", "generate_audio":true, "watermark":false
+}
+```
+
+`duration` 省略时为 5 秒，`ratio` 省略时为 16:9。模型、时长、比例、分辨率、生成音轨和水印按执行渠道校验。固定随机种子、样片、固定镜头、输出尾帧、按帧数建单等未接入的选项会返回参数错误。Hub 以视频秒数计费，`GET /platform/v1/usage` 提供真实用量。建单校验错误遵循 `{"error":{"code":"…","message":"…"}}`。无权限为 403，余额不足为 402，超限为 429。升级前的调用密钥仍可查询自己原有的任务。
+
+### 回调和结果
+
+提供 `callback_url` 后，Hub 会投递 queued、running、succeeded、failed、expired 状态的查询快照，收到 HTTP 2xx 后完成。每个事件失败后最多再投递三次，同一任务按顺序投递。服务重启会继续处理未确认的事件。接收端应保存已处理的事件 ID，在同一业务事务中去重。
+
+使用自己的 Bearer 密钥请求 `GET /platform/v1/callback-signing-key` 获取独立签名 secret。读取原始请求字节，验证时间戳（例如允许 5 分钟偏差）和 HMAC 后再处理 JSON。
+
+```python
+import hashlib, hmac, time
+
+def verify(headers, raw_body, secret):
+    stamp = headers["X-Hub-Timestamp"]
+    event_id = headers["X-Hub-Event-Id"]
+    if not stamp.isdecimal() or abs(time.time() - int(stamp)) > 300:
+        return False
+    message = (stamp + "." + event_id + ".").encode() + raw_body
+    expected = "sha256=" + hmac.new(secret.encode(), message, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected, headers["X-Hub-Signature"])
+```
+
+Hub 验证并保存 MP4 后才发布 succeeded，响应包含实际探测到的时长、比例和音轨信息。持有 `content.video_url` 可在成功后 24 小时内直接下载。之后可凭原密钥访问 `GET /platform/v1/tasks/{id}/video`，直到文件按保留策略移除。轮询和下载与 Webhook 投递独立。可以在 `HUB_SEEDANCE_ALLOWED_ORIGINS` 中逐项配置允许的内网素材和回调源。外部素材 GET 的每次重定向都会重新校验地址，回调 POST 禁止重定向。
+
+协议参考见[方舟创建任务](https://docs.volcengine.com/docs/ark/create-video-generation-task-api)、[查询任务](https://docs.volcengine.com/docs/ark/get-video-generation-task-api)、[分页查询](https://docs.volcengine.com/docs/ark/list-video-generation-tasks-api)和[取消或删除](https://docs.volcengine.com/docs/ark/cancel-or-delete-video-generation-tasks-api)。
 
 ## 节点协议
+
+Windows Agent 对接顺序如下。下面的控制与上传路径供 Worker 使用。外部调用方始终通过 Seedance 任务接口提交和查询。
+
+1. 向 `POST /agent/heartbeat` 发送实例凭据、容量、负载、账号列表和 `models`。每个模型填写 `id`、本地 `executor_model`、`modes`、`durations`、`ratios`、`resolutions`、`generate_audio` 和 `watermark`。最后两项填可实际执行的布尔值数组，空数组表示不接受该选项。
+2. 经管理员批准后使用 `POST /agent/claim` 领取 `job_id`，随后调用 `POST /agent/begin/{job_id}` 确认绑定。领取后、绑定前可以续租或释放预留。
+3. 读取 `GET /agent/jobs/{job_id}` 的 `request` 获取执行用的 Seedance JSON。Hub 将模型映射为节点配置的执行模型名，并把已校验的参考素材换成临时 URL。也可从 `assets` 使用序号逐一读取二进制。原 Windows 管理工具适配器使用 `fields` 和 `assets`，继续调用本机已有的执行引擎。
+4. 使用 `POST /agent/jobs/{job_id}/report` 上报阶段、可选的 `progress`（0～100）、错误或实际使用的账号。执行端应保存建单意图以及本地任务 ID，重启后通过 `/agent/work` 恢复同一任务。
+5. 生成完成后，向 `fields.result_push_url`（`POST /worker/results/{number}`）发送 multipart 表单，文件字段为 `file`，请求头为 `X-Hub-Result-Token: <fields.result_push_token>`。Hub 的 2xx 表示完成确认，上传失败可向原地址重试。单独上报进度完成不会发布成功状态。
+
+
 
 | 方法、路径 | 用途 |
 | --- | --- |
@@ -133,13 +175,37 @@ if result.status == "succeeded":
 | PUT /admin/node-requests/{id}/{decision} | 使用 /admin/state 的 node_requests 中的申请 ID。approve 批准建档，reject 拒绝本次申请。重连产生新的申请 ID，须单独审批 |
 | PUT /admin/nodes/{node}/pause?paused=true | 暂停接单；传 false 恢复 |
 | DELETE /admin/nodes/{node} | 删除电脑，撤销节点密钥并清理账号摘要和专属回传地址。预留任务退回队列，历史任务保留原节点编号。仍有绑定任务待完成、待回传或有待执行指令时返回 409 |
-| POST /admin/keys | 签发 MyH3 或 Seedance 调用方密钥。JSON 包含 name，role 默认且仅允许 client。可选 existing 用于复用已有调用密钥。响应中的明文只展示一次 |
+| POST /admin/keys | 签发 Seedance 调用方密钥。JSON 包含 name，role 默认且仅允许 client。可选 existing 用于复用已有调用密钥。响应中的明文只展示一次 |
 | DELETE /admin/keys/{role}/{name} | 撤销调用方密钥，或撤销升级前已签发的旧版节点密钥。撤销已有的旧版节点密钥会暂停对应节点 |
 
-`nodes[].delivered_video_seconds` 是该执行节点累计成功回传到 H3 的视频时长（秒）。同一任务上报 `downloaded` 和 `delivery_state=delivered` 后，按任务的 `duration` 计入一次。该汇总覆盖全部任务页。
+`nodes[].delivered_video_seconds` 是该执行节点累计归档成功的视频时长（秒）。Hub 完成视频持久化后，按任务的 `duration` 计入一次。该汇总覆盖全部任务页。
 
 节点表显示 `nodes[].today_delivered_video_seconds`，仅统计该节点在北京时间当天确认回传的视频秒数，无回传时为 0。`report_day` 返回此次统计对应的日期，点击秒数可查看该节点当天的时长清单。
 
 管理员可通过 `GET /admin/video-durations?day=2026-12-11` 查询时长清单。按 Hub 首次收到成功回传确认的北京时间自然日归属，历史任务使用最早的成功回传日志时间。缺少确认时间的旧记录仅计入节点累计时长。可选参数 `node` 限定执行节点，`offset` 用于翻页。JSON 返回当天筛选范围内的总条数 `count`、总秒数 `seconds` 和最多 100 条明细 `rows`。加上 `format=csv` 可导出筛选范围内的全部明细。
 
 密钥、原始表单和图片不会出现在管理总览响应中。
+
+
+## 平台管理扩展
+
+这些接口使用管理员 Bearer 密钥。管理台「平台设置」提供用户、密钥策略、模型、调用日志、回调日志和全局并发上限。
+
+| 方法与路径 | 参数或用途 |
+| --- | --- |
+| `GET /admin/platform?offset=0` | 平台配置，最近 50 条回调，按 offset 分页的调用日志 |
+| `POST /admin/platform/users` | `{"name":"工作室","enabled":true}` |
+| `PUT /admin/platform/users/{id}`、`DELETE /admin/platform/users/{id}` | 改名、启停或删除。删除用户会禁用关联的密钥 |
+| `PUT /admin/platform/keys/{account_id}` | 整体更新密钥策略，示例见下方。签发密钥时也可把同一对象放在 `POST /admin/keys` 的 `policy` 字段 |
+| `PUT /admin/platform/models/{model}` | `{"enabled":false}` 停止该模型的新建任务 |
+| `PUT /admin/platform/nodes/{node}/legacy-models` | 为旧 Windows 节点填写实际可用模型列表，字段见 Worker 样例配置。限传统文字和图片能力 |
+| `PUT /admin/platform/settings` | `{"max_inflight":8}` 持久化全局并发上限 |
+| `GET /admin/platform/tasks/{id}` | 查询已保存的原请求、执行历史、成品 SHA-256 和实际结果元数据。升级前的任务可能缺少历史明细 |
+
+```json
+{"user_id":1,"enabled":true,"expires_at":1893456000,"models":["doubao-seedance-2-0-260128"],"concurrency":2,"rpm":60,"daily_seconds":900}
+```
+
+`models:null` 表示所有开放模型，空数组禁止建单。三个额度的 0 表示不限。RPM 按密钥使用滚动 60 秒窗口，并发计算已受理且未结束的任务。每日用量按 UTC 自然日统计成功建单提交的秒数。每把密钥独立拥有任务、素材、余额和流水，同一用户名下的密钥也分别隔离。
+
+节点使用现有心跳、领取、绑定、上报和回传凭据。`PUT /agent/leases/{job_id}` 续租预留或绑定任务，`DELETE /agent/leases/{job_id}` 释放执行前预留。预留过期可重新派发，已开始执行的任务在原节点恢复，心跳自动刷新绑定租约。

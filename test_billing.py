@@ -3,14 +3,14 @@ from concurrent.futures import ThreadPoolExecutor
 
 from db import db, digest, init
 from seedance import TASKS
-from test_hub import beat, fields
-from test_seedance import credentials, MODEL
+from test_hub import beat, submit_task, upload_result
+from test_seedance import MODEL
 
 
 def new_account(http, admin, name):
     key = http.post("/admin/keys", headers=admin, json={"name": name}).raise_for_status().json()["key"]
     auth = {"Authorization": "Bearer " + key}
-    account = http.get("/api/v3/usage", headers=auth).raise_for_status().json()
+    account = http.get("/platform/v1/usage", headers=auth).raise_for_status().json()
     assert account["balance_seconds"] == account["calls"] == 0
     return key, account["account_id"]
 
@@ -18,11 +18,10 @@ def new_account(http, admin, name):
 def test_billing_balance_concurrency_and_isolation(fresh_api):
     http, admin, original, _ = fresh_api
     key, account = new_account(http, admin, "budget")
-    client = {"X-API-Key": key}
-    auth = credentials(client)
+    client = auth = {"Authorization":"Bearer "+key}
     credit = f"/admin/billing/{account}/adjustments"
-    create = lambda i: http.post("/api/v1/videos", headers=client, data=fields(i))
-    usage = lambda: http.get("/api/v3/usage", headers=auth).json()
+    create = lambda i: submit_task(http,client,i,duration=4)
+    usage = lambda: http.get("/platform/v1/usage", headers=auth).json()
     assert create(1).status_code == 402
     assert http.post(credit, headers=auth, json={"delta_seconds":4, "request_id":"1"}).status_code == 401
     def adjust(delta, request_id):
@@ -33,14 +32,14 @@ def test_billing_balance_concurrency_and_isolation(fresh_api):
     assert adjust(2, "3").is_success and adjust(-2, "4").is_success
     with ThreadPoolExecutor(2) as pool:
         results = list(pool.map(create, (1,2)))
-    assert sorted(r.status_code for r in results) == [202,402]
-    i = next(i for i,r in enumerate(results,1) if r.status_code == 202)
-    assert create(i).status_code == 202
-    assert http.post("/api/v1/videos", headers=original, data=fields(i)).status_code == 404
-    assert http.get(f"/api/v1/videos/job_{i}", headers=original).status_code == 404
+    assert sorted(r.status_code for r in results) == [200,402]
+    i = next(i for i,r in enumerate(results,1) if r.status_code == 200)
+    assert create(i).status_code == 200
+    tid = results[i-1].json()["id"]
+    assert http.get(TASKS+"/"+tid, headers=original).status_code == 404
     view = usage()
     assert (view["calls"],view["balance_seconds"],view["used_seconds"]) == (1,0,4)
-    http.post(f"/api/v1/videos/generations/job_{i}/cancel?confirm_cancel=true", headers=client).raise_for_status()
+    http.delete(TASKS+"/"+tid, headers=client).raise_for_status()
     assert usage()["refunded_seconds"] == 0
     with db() as c:
         assert c.execute("SELECT count(*) FROM jobs").fetchone()[0] == 1
@@ -61,7 +60,7 @@ def test_seedance_refunds_only_operator_and_retains_revoked_history(api):
         with db() as c:
             return c.execute("SELECT job FROM seedance_tasks WHERE id=?", (task,)).fetchone()[0]
     path = "/admin/jobs/" + job_for(two) + "/cancel"
-    assert http.post(path,headers=credentials(original)).status_code == 401
+    assert http.post(path,headers=original).status_code == 401
     http.post(path,headers=admin).raise_for_status()
     assert http.post(path,headers=admin).status_code == 409
     beat(http,node,"a")
@@ -69,7 +68,7 @@ def test_seedance_refunds_only_operator_and_retains_revoked_history(api):
     assert jid == job_for(three)
     http.post("/agent/begin/"+jid,headers=node).raise_for_status()
     http.post("/agent/jobs/"+jid+"/report",headers=node,json={"status":"failed","error_code":"RenderError"}).raise_for_status()
-    usage=http.get("/api/v3/usage",headers=auth).json()
+    usage=http.get("/platform/v1/usage",headers=auth).json()
     assert (usage["calls"],usage["charged_seconds"],usage["refunded_seconds"],usage["balance_seconds"]) == (3,15,5,5)
     assert {e["reference"] for e in usage["entries"] if e["kind"]=="refund"} == {two}
     http.delete("/admin/keys/client/studio", headers=admin).raise_for_status()
@@ -83,7 +82,7 @@ def test_node_cancel_confirmation_and_repeated_reports(api):
     http, admin, client, (node,_) = api
     beat(http,node,"a")
     def submit(i):
-        http.post("/api/v1/videos",headers=client,data=fields(i)).raise_for_status()
+        submit_task(http,client,i).raise_for_status()
         jid=http.post("/agent/claim",headers=node).json()["job_id"]
         http.post("/agent/begin/"+jid,headers=node).raise_for_status()
         return jid
@@ -95,10 +94,10 @@ def test_node_cancel_confirmation_and_repeated_reports(api):
     jid = submit(2)
     with db(True) as c:
         c.execute("UPDATE nodes SET seen=0 WHERE id='a'")
-    assert http.post(f"/api/v1/videos/generations/{jid}/cancel?confirm_cancel=true",headers=client).status_code == 503
+    assert http.post(f"/admin/jobs/{jid}/cancel",headers=admin).status_code == 503
     report(jid)
-    balance=http.get("/api/v3/usage",headers=credentials(client)).json()
-    assert balance["balance_seconds"] == 996 and balance["refunded_seconds"] == 4
+    balance=http.get("/platform/v1/usage",headers=client).json()
+    assert balance["balance_seconds"] == 1000 and balance["refunded_seconds"] == 10
 
 
 def test_existing_keys_migrate_once_with_zero_balance(tmp_path,monkeypatch):
@@ -128,5 +127,5 @@ def test_seedance_billed_retry_reuses_paid_job(fresh_api):
         ids = list(pool.map(lambda _: http.post(TASKS, headers=auth, json=body).raise_for_status().json()["id"], range(3)))
     assert len(set(ids)) == 1
     assert http.post(TASKS, headers=auth, json={**body, "duration":4}).status_code == 409
-    result = http.get("/api/v3/usage", headers=auth).json()
+    result = http.get("/platform/v1/usage", headers=auth).json()
     assert (result["balance_seconds"], result["calls"]) == (0, 1)

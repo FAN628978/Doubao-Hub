@@ -22,7 +22,7 @@ def parse_url(url):
     raise HTTPException(400, "请输入有效的 HTTP(S) 地址")
 
 
-def request_url(url, body=None, redirects=3):
+def request_url(url, body=None, redirects=3, *, headers=None, limit=MAX_IMAGE):
     parts = parse_url(url)
     port = parts.port or (443 if parts.scheme == "https" else 80)
     origin = f"{parts.scheme}://{parts.netloc}".lower()
@@ -38,14 +38,18 @@ def request_url(url, body=None, redirects=3):
     conn._create_connection = lambda address, timeout, source: socket.create_connection(addresses[0][4][:2], timeout)
     try:
         path = urlunsplit(("", "", parts.path or "/", parts.query, ""))
-        headers = {"Content-Type": "application/json"} if body is not None else {}
+        headers = {"Content-Type": "application/json", **(headers or {})} if body is not None else {}
         conn.request("POST" if body is not None else "GET", path, body=body, headers=headers)
         response = conn.getresponse()
         if body is None and response.status in (301, 302, 303, 307, 308) and redirects and response.getheader("Location"):
-            return request_url(urljoin(url, response.getheader("Location")), redirects=redirects-1)
+            return request_url(urljoin(url, response.getheader("Location")), redirects=redirects-1, limit=limit)
         if not 200 <= response.status < 300:
-            raise HTTPException(400, f"远端返回 HTTP {response.status}")
+            code = 503 if response.status == 429 or response.status >= 500 else 400
+            raise HTTPException(code, f"远端返回 HTTP {response.status}")
         if body is None:
-            return response.read(MAX_IMAGE + 1)
+            data = response.read(limit + 1)
+            if len(data) > limit:
+                raise HTTPException(413, "远端素材超出大小限制")
+            return data
     finally:
         conn.close()

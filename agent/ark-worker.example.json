@@ -1,0 +1,17 @@
+{
+  "name": "Ark 视频节点",
+  "hub_url": "https://video.example.com",
+  "upstream_base_url": "https://ark.cn-beijing.volces.com/api/v3",
+  "capacity": 1,
+  "account_seconds": 3600,
+  "models": [{
+    "id": "doubao-seedance-2-0-260128",
+    "executor_model": "doubao-seedance-2-0-260128",
+    "modes": ["text2video", "image2video", "first_last_frame", "reference_images", "omni_reference"],
+    "durations": [4,5,6,7,8,9,10,11,12,13,14,15],
+    "ratios": ["16:9","9:16","1:1","4:3","3:4","21:9","adaptive"],
+    "resolutions": ["480p","720p"],
+    "generate_audio": [true,false],
+    "watermark": [true,false]
+  }]
+}

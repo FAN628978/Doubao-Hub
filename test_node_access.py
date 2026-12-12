@@ -1,23 +1,16 @@
 import asyncio
 import httpx
 import pytest
-from test_hub import fields
+from test_hub import submit_task, upload_result
 from db import db
 from hub import app
 
 
-@pytest.mark.parametrize('token', [None, 'p' * 32])
-def test_keyless_node_and_original_admin_boundary(api,monkeypatch,token):
+def test_keyless_node_and_admin_boundary(api,monkeypatch):
     http,admin,client,_=api
     monkeypatch.setenv("HUB_NODE_NETWORKS","127.0.0.1/32")
-    data=fields()
-    if token:
-        data["result_push_token"] = token
-    else:
-        data.pop("result_push_token")
-    data["result_push_url"] += "?h3_execution=2"
-    data["idempotency_key"] += "_r2"
-    jid=http.post("/api/v1/videos",headers=client,data=data).raise_for_status().json()["job_id"]
+    submit_task(http,client).raise_for_status()
+    jid = "job_1"
     async def run():
         async with httpx.AsyncClient(base_url="http://hub",transport=httpx.ASGITransport(app=app,client=("127.0.0.1",42))) as h:
             assert (await h.get("/agent/connection-test")).is_success
@@ -41,7 +34,7 @@ def test_keyless_node_and_original_admin_boundary(api,monkeypatch,token):
             assert (await h.post("/agent/claim")).json()["job_id"]==jid
             (await h.post("/agent/begin/"+jid)).raise_for_status()
             f=(await h.get("/agent/jobs/"+jid)).json()["fields"]
-            assert f["result_push_url"].endswith("/1?h3_execution=2") and f.get("result_push_token") == token
+            assert f["result_push_url"].endswith("/worker/results/1") and f["result_push_token"]
             h.headers["X-Node-Instance"]="b"*32
             assert (await h.post("/agent/heartbeat",json=body)).status_code==409
             second = {**body,"instance":"b"*32,"name":"第二台电脑"}
@@ -64,15 +57,14 @@ def test_delete_node_keeps_history_and_releases_offer(api):
     beat(http,b,"b")
     path = "/admin/nodes/a"
     assert http.delete(path,headers=client).status_code == 401
-    with db(True) as c:
-        c.execute("INSERT INTO callback_routes VALUES (?,?)", ("a","https://legacy.example"))
-    assert http.post("/api/v1/videos",headers=client,data=fields()).is_success
+    assert submit_task(http,client).is_success
     assert http.post("/agent/claim",headers=a).json()["job_id"] == "job_1"
     assert http.post("/agent/begin/job_1",headers=a).is_success
     report = "/agent/jobs/job_1/report"
     assert http.post(report,headers=a,json={"status":"downloaded","delivery_state":"pending"}).is_success
     assert http.delete(path,headers=admin).status_code == 409
     assert http.post(report,headers=a,json={"status":"downloaded","delivery_state":"delivered"}).is_success
+    upload_result(http,a,"job_1")
     with db(True) as c:
         cid = c.execute("INSERT INTO commands(job,action) VALUES('job_1','recall')").lastrowid
     assert http.delete(path,headers=admin).status_code == 409
@@ -81,17 +73,15 @@ def test_delete_node_keeps_history_and_releases_offer(api):
     assert http.post(f"/agent/commands/{cid}/result",headers=a,json={"code":200,"detail":"ok"}).is_success
 
     assert http.put("/admin/nodes/b/pause?paused=true",headers=admin).is_success
-    assert http.post("/api/v1/videos",headers=client,data=fields(2)).is_success
+    assert submit_task(http,client,2).is_success
     assert http.post("/agent/claim",headers=a).json()["job_id"] == "job_2"
     assert http.delete(path,headers=admin).is_success
-    with db() as c:
-        assert not c.execute("SELECT 1 FROM callback_routes WHERE node='a'").fetchone()
     state = http.get("/admin/state",headers=admin).json()
     assert [n["id"] for n in state["nodes"]] == ["b"]
     assert all(k["name"] != "a" for k in state["keys"])
     assert {j["id"]:j["node"] for j in state["jobs"]} == {"job_1":"a","job_2":None}
-    assert http.get("/api/v1/videos/job_1",headers=client).json()["delivery_state"] == "delivered"
-    assert http.post("/api/v1/videos/generations/job_1/recall",headers=client).status_code == 409
+    assert http.get("/api/v3/contents/generations/tasks/cgt-1",headers=client).json()["status"] == "succeeded"
+    assert http.post("/api/v1/videos/generations/job_1/recall",headers=client).status_code == 404
     assert http.post("/agent/claim",headers=a).status_code == 401
     assert http.delete(path,headers=admin).status_code == 404
     assert http.put("/admin/nodes/b/pause?paused=false",headers=admin).is_success

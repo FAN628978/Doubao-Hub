@@ -20,12 +20,6 @@ def charge(c, account, job, seconds, protocol):
               (job, account, seconds, protocol, now, now))
 
 
-def check_owner(c, jid, account):
-    row = c.execute("SELECT account FROM billing_jobs WHERE job=?", (jid,)).fetchone()
-    if row and row["account"] != account:
-        raise HTTPException(404, "任务不存在")
-
-
 def request_cancel(c, jid, origin):
     c.execute("UPDATE billing_jobs SET cancel_origin=? WHERE job=? AND cancel_origin IS NULL", (origin, jid))
 

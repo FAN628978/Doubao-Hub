@@ -1,7 +1,6 @@
 import asyncio
 import csv
 from datetime import date, datetime, timedelta, timezone
-import hashlib
 import io
 import ipaddress
 import json
@@ -15,19 +14,20 @@ import zipfile
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Literal
-from urllib.parse import urlsplit
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.security import APIKeyHeader
-from pydantic import BaseModel, Field, ValidationError
-from starlette.datastructures import Headers, UploadFile
+from pydantic import BaseModel, Field
+from starlette.datastructures import Headers
 
+import platform_admin
+import model_catalog
+import gateway
 import billing
 import seedance
-from media import MAX_IMAGE, image_mime
-from db import db, digest, event, init, insert_job, issue
+from db import db, digest, event, init, issue
 
 ROOT = Path(__file__).resolve().parent
 TTL = 45
@@ -54,17 +54,17 @@ class SubmissionSizeLimit:
         if scope["type"] != "http" or scope["method"] != "POST":
             return await self.app(scope, receive, send)
         path = scope["path"].rstrip("/")
-        if path == "/api/v1/videos":
-            limit = MAX_IMAGE * 9 + 1024 * 1024
+        if path == "/platform/v1/assets":
+            limit = seedance.input_media.MAX_AV + 1024 * 1024
         elif path == seedance.TASKS:
-            limit = MAX_IMAGE * 12 + 1024 * 1024
-        elif path.startswith("/api/v1/doubao-results/"):
+            limit = seedance.input_media.MAX_TOTAL * 4 // 3 + 1024 * 1024
+        elif path.startswith("/worker/results/"):
             limit = seedance.MAX_VIDEO + 1024 * 1024
         else:
             return await self.app(scope, receive, send)
         length = Headers(scope=scope).get("content-length","0")
         if not length.isdecimal() or len(length)>12 or int(length)>limit:
-            response = seedance.error_response(413, "请求体过大") if path == seedance.TASKS else Response(status_code=413)
+            response = seedance.error_response(413, "请求体过大") if path.startswith("/api/v3/") else Response(status_code=413)
             return await response(scope,receive,send)
         total = 0
 
@@ -79,6 +79,7 @@ class SubmissionSizeLimit:
 
 
 app.add_middleware(SubmissionSizeLimit)
+app.add_middleware(gateway.CallLog)
 
 
 key_header = APIKeyHeader(name="X-API-Key", auto_error=False)
@@ -127,53 +128,40 @@ def node_instance(request):
     return "public-" + digest(instance + ":" + credential)
 
 
-def role(expected):
-    def check(request: Request, x_api_key: str | None = Depends(key_header)):
-        if request.scope.get("public_node") and (expected != "agent" or x_api_key
-                or "authorization" in request.headers or not node_peer(request)):
-            raise HTTPException(403, "此入口仅允许节点接入")
-        x_api_key = x_api_key or ""
-        if expected == "agent" and not x_api_key and node_peer(request):
-            instance = request.headers.get("X-Node-Instance","")
-            if not re.fullmatch(r"[0-9a-f]{32}", instance):
-                raise HTTPException(422, "缺少节点实例编号")
-            instance = node_instance(request)
-            with db() as c:
-                n = c.execute("SELECT id,deleted FROM nodes WHERE instance=? ORDER BY deleted LIMIT 1", (instance,)).fetchone()
-                if n and n["deleted"]:
-                    pending = c.execute("SELECT rejected FROM node_requests WHERE instance=?", (instance,)).fetchone()
-                    if pending and not pending["rejected"]:
-                        raise HTTPException(423, "重新接入申请等待管理员审批")
-            if n:
-                if n["deleted"]:
-                    raise HTTPException(410, "该电脑节点已删除")
-                return n["id"]
-            if request.url.path == "/agent/heartbeat":
-                return "pc-" + digest(instance)[:32]
-            raise HTTPException(409, "请先发送节点注册心跳")
-        if expected == "client" and not x_api_key and os.getenv("HUB_TRUST_LOOPBACK") == "1":
-            if request.client and request.client.host in ("127.0.0.1", "::1"):
-                return None
+def agent(request: Request, x_api_key: str | None = Depends(key_header)):
+    if request.scope.get("public_node") and (x_api_key
+            or "authorization" in request.headers or not node_peer(request)):
+        raise HTTPException(403, "此入口仅允许节点接入")
+    x_api_key = x_api_key or ""
+    if not x_api_key and node_peer(request):
+        instance = request.headers.get("X-Node-Instance","")
+        if not re.fullmatch(r"[0-9a-f]{32}", instance):
+            raise HTTPException(422, "缺少节点实例编号")
+        instance = node_instance(request)
         with db() as c:
-            if expected == "client":
-                account = c.execute("SELECT id FROM billing_accounts WHERE key_hash=?", (digest(x_api_key),)).fetchone()
-                if not account:
-                    raise HTTPException(401, "密钥无效")
-                return account["id"]
-            key = c.execute("SELECT name FROM keys WHERE hash=? AND role=?",
-                            (digest(x_api_key), expected)).fetchone()
-        if not key:
-            raise HTTPException(401, "密钥无效")
-        if expected == "agent" and request.url.path != "/agent/heartbeat":
-            with db() as c:
-                bound = c.execute("SELECT instance FROM nodes WHERE id=? AND deleted=0", (key["name"],)).fetchone()
-            if not bound or not bound["instance"] or bound["instance"] != request.headers.get("X-Node-Instance"):
-                raise HTTPException(403, "请使用已审批的安装实例连接")
-        return key["name"]
-    return check
-
-
-client, agent = map(role, ("client", "agent"))
+            n = c.execute("SELECT id,deleted FROM nodes WHERE instance=? ORDER BY deleted LIMIT 1", (instance,)).fetchone()
+            if n and n["deleted"]:
+                pending = c.execute("SELECT rejected FROM node_requests WHERE instance=?", (instance,)).fetchone()
+                if pending and not pending["rejected"]:
+                    raise HTTPException(423, "重新接入申请等待管理员审批")
+        if n:
+            if n["deleted"]:
+                raise HTTPException(410, "该电脑节点已删除")
+            return n["id"]
+        if request.url.path == "/agent/heartbeat":
+            return "pc-" + digest(instance)[:32]
+        raise HTTPException(409, "请先发送节点注册心跳")
+    with db() as c:
+        key = c.execute("SELECT name FROM keys WHERE hash=? AND role=?",
+                        (digest(x_api_key), "agent")).fetchone()
+    if not key:
+        raise HTTPException(401, "密钥无效")
+    if request.url.path != "/agent/heartbeat":
+        with db() as c:
+            bound = c.execute("SELECT instance FROM nodes WHERE id=? AND deleted=0", (key["name"],)).fetchone()
+        if not bound or not bound["instance"] or bound["instance"] != request.headers.get("X-Node-Instance"):
+            raise HTTPException(403, "请使用已审批的安装实例连接")
+    return key["name"]
 
 
 def admin(request: Request):
@@ -186,6 +174,9 @@ def admin(request: Request):
     raise HTTPException(401, "请输入有效的调度中心管理员密钥")
 
 
+app.include_router(platform_admin.router, dependencies=[Depends(admin)])
+
+
 @app.get("/", include_in_schema=False)
 def index():
     return FileResponse(ROOT / "index.html")
@@ -195,10 +186,7 @@ app.mount("/static", StaticFiles(directory=ROOT / "static"), name="static")
 
 
 @app.get("/docs", include_in_schema=False)
-def docs(request: Request):
-    # H3 probes /docs with the same credentials it uses for generation.
-    if request.headers.get("X-API-Key") or "text/html" not in request.headers.get("accept",""):
-        client(request, request.headers.get("X-API-Key"))
+def docs():
     return FileResponse(ROOT / "API.md", media_type="text/plain; charset=utf-8")
 
 
@@ -206,7 +194,7 @@ def docs(request: Request):
 def download_agent():
     package = io.BytesIO()
     with zipfile.ZipFile(package,"w",zipfile.ZIP_DEFLATED) as archive:
-        for name in ("agent.py","requirements.txt","install.ps1","start.ps1"):
+        for name in ("agent.py","requirements.txt","install.ps1","start.ps1","ark_worker.py","ark-worker.example.json"):
             archive.write(ROOT/"agent"/name,name)
         archive.write(ROOT/"README.md","README.md")
     return Response(package.getvalue(),media_type="application/zip",
@@ -216,11 +204,6 @@ def download_agent():
 @app.get("/deployment", include_in_schema=False)
 def deployment():
     return FileResponse(ROOT/"README.md",media_type="text/plain; charset=utf-8")
-
-
-@app.get("/api/v1/doubao-capabilities", dependencies=[Depends(client)])
-def capabilities():
-    return {"keyless_callback": True, "myh3_callback_url": True}
 
 
 @app.get("/agent/connection-test")
@@ -295,171 +278,12 @@ def reapply(payload: ReapplyInput, request: Request):
         return {"state": "pending_approval"}
 
 
-class Submission(BaseModel):
-    job_id: str | None = Field(None, pattern=r"^job_[1-9][0-9]*$", max_length=64)
-    idempotency_key: str | None = Field(None, min_length=1, max_length=128)
-    prompt: str = Field(min_length=1, max_length=10000)
-    mode: Literal["text2video", "image2video", "first_last_frame", "reference_images"] = "text2video"
-    duration: int = Field(4, ge=1, le=60)
-    ratio: str = Field("16:9", min_length=1, max_length=16)
-    model: str | None = Field(None, max_length=64)
-    submit_mode: Literal["auto", "manual"] | None = None
-    auto_start: bool | None = None
-    task_name: str = Field("", max_length=160)
-    project_name: str = Field("", max_length=120)
-    episode_name: str = Field("", max_length=120)
-    shot_name: str = Field("", max_length=120)
-    result_push_url: str = Field(min_length=1, max_length=2048)
-    result_push_token: str | None = Field(default=None, min_length=16, max_length=256)
-
-
-def callback_task_id(data):
-    source = data.get("result_push_url")
-    if source:
-        try:
-            parsed = urlsplit(source)
-            match = re.search(r"/api/v1/doubao-results/([1-9][0-9]*)$",parsed.path)
-            if match and (not parsed.query or re.fullmatch(r"h3_execution=[0-9]+", parsed.query)) and not parsed.fragment:
-                return match[1]
-        except ValueError:
-            pass
-        raise HTTPException(422,"MyH3 回传路径缺少有效的原任务编号")
-    match = re.fullmatch(r"h3-video-task-([1-9][0-9]*)(?:_r[0-9]+)?",data.get("idempotency_key",""))
-    if match:
-        return match[1]
-    if data.get("job_id"):
-        return data["job_id"][4:]
-    raise HTTPException(422,"需要 MyH3 原任务编号或原回传地址")
-
-
-def normalized_route(raw):
-    value = raw.strip().rstrip("/")
-    if not value:
-        return ""
-    try:
-        u = urlsplit(value)
-        valid = (u.scheme in ("http","https") and u.hostname and u.username is None
-                 and u.password is None and u.port != 0 and not u.query and not u.fragment
-                 and not any(c.isspace() for c in value) and "\\" not in value)
-    except ValueError:
-        valid = False
-    without_id = value.removesuffix("/{id}")
-    if not valid or "{" in without_id or "}" in without_id:
-        raise HTTPException(422,"请输入 HTTP(S) 地址，可用末尾的 /{id} 指定完整回传路径")
-    return value
-
-
-def resolve_callback(c, node, task_id):
-    row = c.execute("""SELECT url FROM callback_routes WHERE node IN (?, '') AND url!=''
-                       ORDER BY (node=?) DESC LIMIT 1""",(node,node)).fetchone()
-    if not row:
-        raise HTTPException(409,"请先设置 MyH3 默认回传地址或节点覆盖地址")
-    base = normalized_route(row["url"])
-    if base.endswith("/{id}"):
-        return base[:-4]+task_id
-    if not base.endswith("/api/v1/doubao-results"):
-        base += "/api/v1/doubao-results"
-    return base + "/" + task_id
-
-
-def view(j):
-    snap = json.loads(j["snapshot"])
-    fields = json.loads(j["fields"])
-    return {**{k: fields.get(k) for k in ("duration", "mode", "ratio", "submit_mode")},
-            **snap, "job_id": j["id"], "status": j["status"], "delivery_state": j["delivery"],
-            "status_url": "/api/v1/videos/" + j["id"]}
-
-
 def job(c, jid, node=None):
     j = c.execute("SELECT * FROM jobs WHERE id=?", (jid,)).fetchone()
-    if not j or (node is not None and (j["node"] != node or j["phase"] != "bound")):
+    if not j or (node is not None and (j["node"] != node or j["phase"] != "bound"
+            or not c.execute("SELECT 1 FROM seedance_tasks WHERE job=?", (jid,)).fetchone())):
         raise HTTPException(404, "任务不存在")
     return j
-
-
-form_schema = Submission.model_json_schema()
-form_schema["properties"].update({
-    "reference": {"type":"array","items":{"type":"string","format":"binary"},"maxItems":9},
-    "first_frame":{"type":"string","format":"binary"},"last_frame":{"type":"string","format":"binary"}
-})
-
-
-@app.post("/api/v1/videos", status_code=202,
-          openapi_extra={"requestBody":{"required":True,"content":{"multipart/form-data":{"schema":form_schema}}}})
-async def submit(request: Request, owner: int | None = Depends(client)):
-    if owner is None:
-        raise HTTPException(401, "提交视频任务需要调用方密钥")
-    async with request.form(max_files=9, max_fields=25, max_part_size=48_000) as form:
-        if form.get("account_id"):
-            raise HTTPException(422, "跨节点任务由本机管理工具选择账号，请留空 account_id")
-        try:
-            data = Submission.model_validate(dict(form)).model_dump(exclude_none=True)
-        except ValidationError as e:
-            raise HTTPException(422, e.errors()[0]["loc"][0] + " 参数无效")
-        task_id = callback_task_id(data)
-        raw = data["result_push_url"]
-        try:
-            url = urlsplit(raw)
-            valid_url = (url.scheme in ("http", "https") and url.hostname and url.port != 0
-                         and url.username is None and url.password is None and "#" not in raw
-                         and not any(ch.isspace() or ord(ch) < 32 for ch in raw) and "\\" not in raw)
-        except ValueError:
-            valid_url = False
-        if not valid_url:
-            raise HTTPException(422, "MyH3 必须提供完整的 HTTP(S) 回传地址")
-        files = []
-        for key, part in form.multi_items():
-            if not isinstance(part, UploadFile):
-                continue
-            if key not in ("reference", "first_frame", "last_frame"):
-                raise HTTPException(422, "图片字段无效")
-            b = await part.read(MAX_IMAGE + 1)
-            if not b or len(b) > MAX_IMAGE:
-                raise HTTPException(413, "单图须为 1B 至 15MB")
-            mime = image_mime(b)
-            files.append((key, mime, b))
-    names = sorted(x[0] for x in files)
-    valid = {"text2video": [], "image2video": ["first_frame"], "first_last_frame": ["first_frame","last_frame"],
-             "reference_images": ["reference"] * max(1, len(names))}
-    if names != valid[data["mode"]]:
-        raise HTTPException(422, "素材与生成模式不匹配")
-    jid = data.pop("job_id", None) or "job_" + str(secrets.randbits(100) + 1)
-    idem = data.pop("idempotency_key", None) or ("hub-" + jid)
-    identity = {k: v for k,v in data.items() if k not in
-                ("result_push_url","result_push_token","model","task_name","auto_start")}
-    identity["images"] = [(k, hashlib.sha256(b).hexdigest()) for k, _, b in files]
-    fp = digest(json.dumps(identity, sort_keys=True))
-    with db(True) as c:
-        existing = c.execute("SELECT * FROM jobs WHERE idem=?", (idem,)).fetchone()
-        if existing:
-            seedance.require_legacy_job(c, existing["id"])
-            billing.check_owner(c, existing["id"], owner)
-            if existing["fp"] != fp or (form.get("job_id") and existing["id"] != jid):
-                raise HTTPException(409, "幂等键已用于其他生成请求")
-            old = json.loads(existing["fields"])
-            old_task_id = old.get("myh3_task_id") or callback_task_id(old)
-            if old_task_id != task_id or (existing["phase"] == "bound" and (
-                    (not old.get("myh3_task_id") and old.get("result_push_url") != data["result_push_url"])
-                    or (not old.get("keyless_callback") and old.get("result_push_token") != data.get("result_push_token")))):
-                raise HTTPException(409, "原节点已接收任务，回传凭据不能替换")
-            if existing["phase"] != "bound":
-                c.execute("UPDATE jobs SET fields=?,title=? WHERE id=?",
-                          (json.dumps(data), data["task_name"], existing["id"]))
-            return view(existing)
-        try:
-            insert_job(c, jid, idem, fp, data, files)
-            billing.charge(c, owner, jid, data["duration"], "MyH3")
-        except sqlite3.IntegrityError:
-            raise HTTPException(409, "job_id 已占用")
-        return view(job(c, jid))
-
-
-@app.get("/api/v1/videos/{jid}")
-def poll(jid: str, owner: int | None = Depends(client)):
-    with db() as c:
-        seedance.require_legacy_job(c, jid)
-        billing.check_owner(c, jid, owner)
-        return view(job(c, jid))
 
 
 class Account(BaseModel):
@@ -479,6 +303,7 @@ class Heartbeat(BaseModel):
     busy: int = Field(ge=0)
     accepting: bool
     accounts: list[Account] = Field(max_length=5000)
+    models: list[model_catalog.ModelProfile] | None = Field(None, max_length=128)
 
 
 @app.post("/agent/heartbeat")
@@ -528,6 +353,12 @@ def heartbeat(h: Heartbeat, request: Request, node: str = Depends(agent)):
         c.execute("UPDATE nodes SET instance=?,name=?,seen=?,capacity=?,busy=?,accepting=?,accounts=? WHERE id=?",
                   (instance,name,time.time(),h.capacity,h.busy,h.accepting,
                    accounts,node))
+        if h.models is not None:
+            c.execute("INSERT OR REPLACE INTO node_models VALUES(?,?)",
+                      (node,json.dumps([p.model_dump() for p in h.models])))
+        elif h.capacity:
+            c.execute("DELETE FROM node_models WHERE node=?", (node,))
+        c.execute("UPDATE jobs SET lease=? WHERE node=? AND phase='bound' AND settled=0", (time.time()+TTL,node))
         return {"paused": bool(n["paused"])}
 
 
@@ -544,6 +375,8 @@ def expire_offers(c):
 
 
 def candidates(c, jid, duration, target=None, exclude_job=""):
+    if not c.execute("SELECT 1 FROM seedance_tasks WHERE job=?", (jid,)).fetchone():
+        return []
     rows = c.execute("""SELECT n.*,
         (SELECT count(*) FROM jobs j WHERE j.node=n.id AND j.phase='bound' AND j.settled=0
            AND j.status NOT IN ('downloaded','failed','needs_review')) AS bound,
@@ -552,10 +385,7 @@ def candidates(c, jid, duration, target=None, exclude_job=""):
            AND (j.snapshot='{}' OR j.first_report>n.seen)) AS unobserved,
         (SELECT count(*) FROM jobs j WHERE j.node=n.id AND j.phase='offered' AND j.id!=?) AS reserved
         FROM nodes n WHERE n.deleted=0 AND n.seen>=? AND n.paused=0 AND n.accepting=1
-        AND (? IS NULL OR n.id=?) AND (
-            (SELECT json_extract(fields, '$.result_push_url') FROM jobs WHERE id=?) NOT LIKE '/%'
-            OR EXISTS (SELECT 1 FROM callback_routes r
-        WHERE r.node IN (n.id, '') AND r.url!=''))""", (exclude_job,time.time()-TTL,target,target,jid))
+        AND (? IS NULL OR n.id=?)""", (exclude_job,time.time()-TTL,target,target))
     active = c.execute("""SELECT n.id,n.accounts FROM nodes n WHERE
         (n.seen>=? AND n.busy>0) OR EXISTS (SELECT 1 FROM jobs j WHERE j.node=n.id AND j.settled=0
         AND j.status NOT IN ('downloaded','failed'))""",(time.time()-TTL,)).fetchall()
@@ -564,13 +394,16 @@ def candidates(c, jid, duration, target=None, exclude_job=""):
         for account in json.loads(other["accounts"]):
             if account.get("identity"):
                 owners.setdefault(account["identity"],set()).add(other["id"])
-    maximum = int(os.getenv("HUB_MAX_INFLIGHT","0"))
+    maximum = platform_admin.max_inflight(c)
     if maximum and c.execute("""SELECT count(*) FROM jobs WHERE phase IN ('offered','bound')
         AND id!=? AND settled=0 AND status NOT IN ('downloaded','failed')""",(exclude_job,)).fetchone()[0] >= maximum:
         return []
     ranked = []
     local_account_nodes = {node.strip() for node in os.getenv("HUB_ALLOW_EMPTY_ACCOUNTS", "").split(",")}
+    needs = model_catalog.requirements(c, jid)
     for n in rows:
+        if needs and not model_catalog.worker_model(c, n["id"], needs):
+            continue
         inventory = json.loads(n["accounts"])
         if any(owners.get(a.get("identity"),set()) - {n["id"]} for a in inventory):
             continue
@@ -594,17 +427,20 @@ def reserve(c, jid, node, lease):
 def claim(node: str = Depends(agent)):
     with db(True) as c:
         expire_offers(c)
-        offered = c.execute("""SELECT id,lease FROM jobs WHERE phase='offered' AND node=?
+        offered = c.execute("""SELECT id,lease FROM jobs WHERE phase='offered' AND node=? AND id IN (SELECT job FROM seedance_tasks)
             ORDER BY (lease>=0) DESC,pin_order DESC,created,id LIMIT 1""", (node,)).fetchone()
         if offered:
             if offered["lease"] == -1:
                 c.execute("UPDATE jobs SET lease=? WHERE id=?", (time.time()+20,offered["id"]))
             return {"job_id": offered["id"]}
         if auto_dispatch(c):
-            for row in c.execute("""SELECT id,duration,target_node FROM (SELECT id,duration,target_node,pin_order,created,
-                    row_number() OVER(PARTITION BY duration,target_node ORDER BY pin_order DESC,created,id) AS rank
-                    FROM jobs WHERE phase='waiting' AND (target_node IS NULL OR target_node=?))
-                    WHERE rank=1 ORDER BY pin_order DESC,created,id""",(node,)):
+            for row in c.execute("""SELECT id,duration,target_node FROM (
+                    SELECT j.id,j.duration,j.target_node,j.pin_order,j.created,row_number() OVER (
+                        PARTITION BY j.duration,j.target_node,g.requirements ORDER BY j.pin_order DESC,j.created,j.id
+                    ) AS rank FROM jobs j JOIN seedance_tasks t ON t.job=j.id
+                    LEFT JOIN generation_requests g ON g.job=j.id WHERE j.phase='waiting'
+                    AND (j.target_node IS NULL OR j.target_node=?))
+                    WHERE rank=1 ORDER BY pin_order DESC,created,id""", (node,)):
                 pool = candidates(c, row["id"], row["duration"],row["target_node"])
                 if pool and pool[0] == node:
                     reserve(c,row["id"],node,time.time()+20)
@@ -612,11 +448,34 @@ def claim(node: str = Depends(agent)):
         return {"job_id": None}
 
 
+@app.put("/agent/leases/{jid}")
+def renew(jid: str, node: str = Depends(agent)):
+    with db(True) as c:
+        now = time.time()
+        until = now + TTL
+        changed = c.execute("""UPDATE jobs SET lease=? WHERE id=? AND node=? AND settled=0 AND
+                               (phase='bound' OR (phase='offered' AND lease>=?))""", (until,jid,node,now))
+        if not changed.rowcount:
+            raise HTTPException(409, "任务租约不存在或已过期")
+        return {"expires_at":until}
+
+
+@app.delete("/agent/leases/{jid}")
+def release(jid: str, node: str = Depends(agent)):
+    with db(True) as c:
+        if not c.execute("""UPDATE jobs SET phase='waiting',node=NULL,lease=0 WHERE id=? AND node=?
+                            AND phase='offered'""", (jid,node)).rowcount:
+            raise HTTPException(409, "只能释放执行前的预留")
+        return {"ok":True}
+
+
 @app.post("/agent/begin/{jid}")
-def begin(jid: str, request: Request, node: str = Depends(agent)):
+def begin(jid: str, node: str = Depends(agent)):
     with db(True) as c:
         expire_offers(c)
         j = job(c, jid)
+        if not c.execute("SELECT 1 FROM seedance_tasks WHERE job=?", (jid,)).fetchone():
+            raise HTTPException(404,"任务不存在")
         if j["phase"] == "bound" and j["node"] == node:
             return {"ok": True}
         n = c.execute("SELECT * FROM nodes WHERE id=?", (node,)).fetchone()
@@ -627,17 +486,9 @@ def begin(jid: str, request: Request, node: str = Depends(agent)):
             c.execute("UPDATE jobs SET phase='waiting',node=NULL,lease=0 WHERE id=?", (jid,))
             return JSONResponse({"detail":"节点可用容量已变化，任务已返回队列"},status_code=409)
         fields = json.loads(j["fields"])
-        # Older queued jobs retained only the callback path. Finish them with their saved route.
-        if fields["result_push_url"].startswith("/"):
-            task_id = callback_task_id(fields)
-            target = resolve_callback(c,node,task_id)
-            if not request.headers.get("X-API-Key") or not fields.get("result_push_token"):
-                fields.pop("result_push_token", None)
-                fields["keyless_callback"] = True
-                revision = re.fullmatch(r"h3-video-task-[1-9][0-9]*_r([1-9][0-9]*)", j["idem"])
-                if revision:
-                    target += "?h3_execution=" + revision[1]
-            fields.update(myh3_task_id=task_id,result_push_url=target)
+        needs = model_catalog.requirements(c, jid)
+        if needs:
+            fields["model"] = model_catalog.worker_model(c, node, needs)
         c.execute("UPDATE jobs SET phase='bound',fields=? WHERE id=?", (json.dumps(fields),jid))
         seedance.transition(c, jid, "running")
         event(c, "分配", jid, "执行节点 " + node)
@@ -650,7 +501,7 @@ def work(node: str = Depends(agent)):
         return [dict(r) for r in c.execute("""SELECT j.id,j.status,j.snapshot,EXISTS(SELECT 1 FROM commands x WHERE x.job=j.id
             AND x.state IN ('pending','running')) AS has_command,EXISTS(SELECT 1 FROM commands x WHERE x.job=j.id
             AND x.action='cancel' AND x.state IN ('pending','running')) AS cancel_requested FROM jobs j
-            WHERE node=? AND phase='bound' AND (settled=0 OR EXISTS
+            WHERE node=? AND phase='bound' AND j.id IN (SELECT job FROM seedance_tasks) AND (settled=0 OR EXISTS
             (SELECT 1 FROM commands x WHERE x.job=j.id AND x.state IN ('pending','running')))
             ORDER BY created""", (node,))]
 
@@ -660,10 +511,31 @@ def payload(jid: str, node: str = Depends(agent)):
     with db() as c:
         j = job(c,jid,node)
         fields = json.loads(j["fields"])
-        fields.pop("myh3_task_id",None)
-        fields.pop("keyless_callback",None)
-        return {"fields": {**fields, "job_id":jid, "idempotency_key":j["idem"]},
-                "assets":[dict(r) for r in c.execute("SELECT seq,field,mime FROM assets WHERE job=? ORDER BY seq",(jid,))]}
+        result = {"fields": {**fields, "job_id":jid, "idempotency_key":j["idem"]},
+                  "assets":[dict(r) for r in c.execute("SELECT seq,field,mime FROM assets WHERE job=? ORDER BY seq",(jid,))]}
+        task = c.execute("""SELECT t.id,t.base,t.download_key,g.request FROM seedance_tasks t
+                            LEFT JOIN generation_requests g ON g.job=t.job WHERE t.job=?""", (jid,)).fetchone()
+        if task:
+            if task["request"]:
+                request = json.loads(task["request"])
+                request.pop("callback_url", None)
+            else:
+                request = {"content":[{"type":"text","text":fields["prompt"]}]}
+            request.update({k:fields[k] for k in ("model","ratio","duration","resolution","generate_audio","watermark")
+                            if k in fields})
+            inputs = iter([item for item in request["content"] if item["type"] != "text"])
+            for asset in result["assets"]:
+                seq = asset["seq"]
+                sig = seedance.input_signature(task["download_key"], seq)
+                asset["url"] = f"{task['base']}/platform/v1/inputs/{task['id']}/{seq}/{sig}"
+                kind = asset["mime"].split("/")[0] + "_url"
+                item = next(inputs,None)
+                if item is None:
+                    item = {"type":kind,"role":"reference_image" if asset["field"]=="reference" else asset["field"]}
+                    request["content"].append(item)
+                item[kind] = {"url":asset["url"]}
+            result["request"] = request
+        return result
 
 
 @app.get("/agent/jobs/{jid}/assets/{seq}")
@@ -686,6 +558,7 @@ class Report(BaseModel):
     delivery_next_retry_at: str = Field("",max_length=64)
     account_id: str = Field("",max_length=100)
     accepted: bool = False
+    progress: float | None = Field(None,ge=0,le=100)
 
 
 @app.post("/agent/jobs/{jid}/report")
@@ -693,80 +566,50 @@ def report(jid: str, r: Report, node: str = Depends(agent)):
     with db(True) as c:
         j = job(c,jid,node)
         ark = c.execute("SELECT status FROM seedance_tasks WHERE job=?", (jid,)).fetchone()
-        if ark and ark["status"] in ("succeeded", "expired"):
+        if ark["status"] not in seedance.ACTIVE:
             return {"ok": True}
-        snap = r.model_dump()
+        snap = r.model_dump(exclude_none=True)
         if json.loads(j["snapshot"]).get("accepted"):
             snap["accepted"] = True
         if snap == json.loads(j["snapshot"]):
             return {"ok":True}
+        c.execute("INSERT INTO execution_records(job,at,node,status,snapshot) VALUES(?,?,?,?,?)",
+                  (jid,time.time(),node,r.status,json.dumps(snap)))
         if r.status == "failed":
             seedance.record_failure(c, jid, r.error_code, r.error_message)
-            if not ark and not j["video_delivered"] and r.error_code == "USER_CANCELED":
-                billing.confirm_cancel(c, jid)
-        settled = (r.status in ("downloaded","failed") and r.delivery_state == "delivered"
-                   or bool(ark) and r.status == "failed")
-        confirmed = (r.status == "downloaded" and r.delivery_state == "delivered"
-                     and not ark)
+        settled = r.status == "failed"
         now = time.time()
         if j["status"] != r.status or j["delivery"] != r.delivery_state:
             event(c, "状态", jid, r.status + " / " + (r.delivery_state or "待回传"))
         c.execute("""UPDATE jobs SET status=?,snapshot=?,delivery=?,settled=?,
-                     video_delivered_at=CASE WHEN video_delivered=0 AND ? THEN ? ELSE video_delivered_at END,
-                     video_delivered=MAX(video_delivered, ?),
                      first_report=CASE WHEN first_report=0 THEN ? ELSE first_report END WHERE id=?""",
-                  (r.status,json.dumps(snap),r.delivery_state,settled,confirmed,int(now),confirmed,now,jid))
+                  (r.status,json.dumps(snap),r.delivery_state,settled,now,jid))
         return {"ok": True}
-
-
-@app.post("/api/v1/videos/generations/{jid}/{action}")
-async def command(jid: str, action: Literal["start","cancel","recall"], confirm_cancel: bool=False,
-                  owner: int | None = Depends(client)):
-    return await run_command(jid, action, confirm_cancel, owner=owner)
 
 
 @app.post("/admin/jobs/{jid}/cancel", dependencies=[Depends(admin)])
 async def operator_cancel(jid: str):
-    return await run_command(jid, "cancel", True, operator=True)
-
-
-async def run_command(jid, action, confirm_cancel, owner=None, operator=False):
-    if action == "cancel" and not confirm_cancel:
-        raise HTTPException(400, "取消任务需要 confirm_cancel=true")
+    action = "cancel"
     with db(True) as c:
         j = job(c,jid)
-        origin = "operator" if operator else "client"
-        if operator:
-            if j["settled"] or j["phase"] == "closed" or j["status"] in ("failed", "downloaded"):
-                raise HTTPException(409, "任务已结束")
-            ark = c.execute("SELECT status FROM seedance_tasks WHERE job=?", (jid,)).fetchone()
-            if ark and ark["status"] not in seedance.ACTIVE:
-                raise HTTPException(409, "任务已结束")
-        else:
-            seedance.require_legacy_job(c, jid)
-            billing.check_owner(c, jid, owner)
-        if j["phase"] != "bound" and action == "cancel":
+        if j["settled"] or j["phase"] == "closed" or j["status"] in ("failed","downloaded"):
+            raise HTTPException(409, "任务已结束")
+        if j["phase"] != "bound":
             c.execute("""UPDATE jobs SET phase='closed',node=NULL,status='failed',settled=1,
                 snapshot='{"error_code":"USER_CANCELED"}' WHERE id=?""",(jid,))
-            billing.request_cancel(c, jid, origin)
+            billing.request_cancel(c, jid, "operator")
             seedance.transition(c, jid, "cancelled")
             billing.confirm_cancel(c, jid)
             event(c,"取消",jid,"执行前已取消")
             return {"id": jid, "status":"stopped"}
-        if j["phase"] != "bound":
-            raise HTTPException(409, "任务尚未交给执行节点")
-        if j["status"] == "downloaded" and action == "cancel":
-            raise HTTPException(409, "任务已处理完成，不能取消")
         current = c.execute("SELECT * FROM commands WHERE job=? AND state IN ('pending','running')",(jid,)).fetchone()
         if current and current["action"] != action:
             raise HTTPException(409, "该任务有指令正在执行")
         n = c.execute("SELECT seen,deleted FROM nodes WHERE id=?", (j["node"],)).fetchone()
         if n["deleted"]:
             raise HTTPException(409, "原执行节点已删除")
-        if action != "cancel" and n["seen"] < time.time()-TTL:
-            raise HTTPException(503, "执行节点离线")
-        if action == "cancel" and not current:
-            billing.request_cancel(c, jid, origin)
+        if not current:
+            billing.request_cancel(c, jid, "operator")
         cid = current["id"] if current else c.execute(
             "INSERT INTO commands(job,action,created) VALUES(?,?,?)",(jid,action,time.time())).lastrowid
     if n["seen"] < time.time()-TTL:
@@ -779,9 +622,6 @@ async def run_command(jid, action, confirm_cancel, owner=None, operator=False):
                 if row["code"] >= 400:
                     raise HTTPException(row["code"],row["detail"])
                 return {"id":jid,"job_id":jid,"status":row["detail"]}
-    if action != "cancel":
-        with db(True) as c:
-            c.execute("UPDATE commands SET state='done',code=503,detail='节点未领取指令' WHERE id=? AND state='pending'",(cid,))
     raise HTTPException(504, "节点尚未确认执行结果，请查询原任务")
 
 
@@ -818,6 +658,7 @@ def finish_command(cid: int, r: CommandResult, node: str = Depends(agent)):
                 ark = c.execute("SELECT status FROM seedance_tasks WHERE job=?", (row["job"],)).fetchone()
                 if ark:
                     seedance.transition(c, row["job"], "cancelled")
+                    c.execute("UPDATE jobs SET status='failed',settled=1 WHERE id=?", (row["job"],))
                 elif not j["video_delivered"]:
                     billing.confirm_cancel(c, row["job"])
             elif 400 <= r.code < 500:
@@ -830,6 +671,7 @@ class KeyInput(BaseModel):
     name: str = Field(min_length=1,max_length=64,pattern=r"^[\w.-]+$")
     role: Literal["client"] = "client"
     existing: str | None = Field(None,min_length=1,max_length=256)
+    policy: gateway.KeyPolicy = Field(default_factory=gateway.KeyPolicy)
 
 
 @app.post("/admin/keys", dependencies=[Depends(admin)])
@@ -837,6 +679,8 @@ def add_key(k: KeyInput):
     try:
         with db(True) as c:
             raw = issue(c,k.role,k.name,k.existing)
+            account = c.execute("SELECT id FROM billing_accounts WHERE key_hash=?", (digest(raw),)).fetchone()[0]
+            gateway.set_policy(c, account, k.policy)
             event(c,"密钥",k.name,"已签发 " + k.role)
             return {"key":raw}
     except sqlite3.IntegrityError:
@@ -1000,7 +844,6 @@ def delete_node(node: str):
         c.execute("""UPDATE nodes SET deleted=1,paused=1,seen=0,capacity=0,busy=0,
                      accepting=0,accounts='[]' WHERE id=?""", (node,))
         c.execute("UPDATE jobs SET target_node=NULL WHERE target_node=? AND phase='waiting'", (node,))
-        c.execute("DELETE FROM callback_routes WHERE node=?", (node,))
         c.execute("DELETE FROM node_requests WHERE node=? AND rejected=0", (node,))
         c.execute("DELETE FROM keys WHERE role='agent' AND name=?", (node,))
         event(c, "节点", node, "已删除电脑节点")

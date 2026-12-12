@@ -16,4 +16,8 @@ listen_host="${HUB_HOST:-127.0.0.1}"
 if [[ "$listen_host" == '*' ]]; then
     listen_host=''
 fi
-exec uv run --frozen --no-dev python -m uvicorn hub:app --host "$listen_host" --port "${HUB_PORT:-8771}" --no-proxy-headers --no-access-log
+extras=()
+if [[ "${HUB_VIDEO_STORAGE:-local}" == s3 ]]; then
+    extras+=(--extra s3)
+fi
+exec uv run --frozen --no-dev "${extras[@]}" python -m uvicorn hub:app --host "$listen_host" --port "${HUB_PORT:-8771}" --no-proxy-headers --no-access-log

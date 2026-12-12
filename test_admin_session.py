@@ -6,7 +6,7 @@ from manage import rotate_admin_token
 
 def test_local_admin_and_rotation(fresh_api):
     http, admin, client, _ = fresh_api
-    for headers in ({}, client, {"Authorization": "Bearer " + client["X-API-Key"]}):
+    for headers in ({}, client, {"Authorization": "Bearer " + client["Authorization"].removeprefix("Bearer ")}):
         assert http.get("/admin/state", headers=headers).status_code == 401
     assert http.get("/admin/state", headers=admin).is_success
     replacement = rotate_admin_token()
@@ -23,4 +23,5 @@ def test_standalone_entry_and_download(fresh_api):
         assert http.get("/static/" + asset).is_success
     package = http.get("/download/windows-agent.zip")
     with ZipFile(BytesIO(package.content)) as archive:
-        assert set(archive.namelist()) == {"agent.py", "start.ps1", "requirements.txt", "install.ps1", "README.md"}
+        assert set(archive.namelist()) == {"agent.py", "start.ps1", "requirements.txt", "install.ps1", "README.md",
+                                          "ark_worker.py", "ark-worker.example.json"}

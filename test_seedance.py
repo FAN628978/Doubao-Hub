@@ -3,6 +3,7 @@ import io
 import json
 import re
 import time
+from pathlib import Path
 from urllib.parse import urlsplit
 
 from PIL import Image
@@ -15,15 +16,11 @@ TASKS = seedance.TASKS
 MODEL = "doubao-seedance-2-0-260128"
 
 
-def credentials(client):
-    return {"Authorization": "Bearer " + client["X-API-Key"]}
-
-
 def test_caller_key_format_and_import(fresh_api):
     http, admin, client, _ = fresh_api
     assert re.fullmatch(r"ark-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}-[A-Za-z0-9._-]+",
-                        client["X-API-Key"])
-    assert http.get(TASKS, headers=credentials(client)).is_success
+                        client["Authorization"].removeprefix("Bearer "))
+    assert http.get(TASKS, headers=client).is_success
     imported = http.post("/admin/keys", headers=admin, json={"name":"legacy-client", "existing":"legacy-test-value"})
     assert imported.json()["key"] == "legacy-test-value"
     assert http.get(TASKS, headers={"Authorization": "Bearer legacy-test-value"}).is_success
@@ -34,9 +31,19 @@ def create(http, auth, **kwargs):
     return http.post(TASKS, json=body, headers=auth).raise_for_status().json()["id"]
 
 
+def claim_ready(http, node):
+    deadline = time.monotonic() + 6
+    while time.monotonic() < deadline:
+        jid = http.post("/agent/claim", headers=node).raise_for_status().json()["job_id"]
+        if jid:
+            return jid
+        time.sleep(.05)
+    raise AssertionError("等待可领取的任务超时")
+
+
 def bind(http, node):
     beat(http, node, "a")
-    jid = http.post("/agent/claim", headers=node).json()["job_id"]
+    jid = claim_ready(http, node)
     http.post("/agent/begin/" + jid, headers=node).raise_for_status()
     fields = http.get("/agent/jobs/" + jid, headers=node).json()["fields"]
     return jid, fields
@@ -44,9 +51,9 @@ def bind(http, node):
 
 def test_node_upload_download_and_persistent_callbacks(api, monkeypatch):
     http, _, client, (node, _) = api
-    auth = credentials(client)
+    auth = client
     notifications = []
-    monkeypatch.setattr(seedance, "request_url", lambda url, body: notifications.append((url, json.loads(body))))
+    monkeypatch.setattr(seedance, "request_url", lambda url, body, **kwargs: notifications.append((url, json.loads(body))))
     monkeypatch.setenv("HUB_SEEDANCE_BASE_URL", "https://videos.example")
     callback = "https://client.example/events?recipient=1"
     task_id = create(http, auth, callback_url=callback)
@@ -58,7 +65,7 @@ def test_node_upload_download_and_persistent_callbacks(api, monkeypatch):
     assert [queued["status"], running["status"]] == ["queued", "running"]
     upload = urlsplit(fields["result_push_url"]).path
     token = {"X-Doubao-Push-Token": fields["result_push_token"]}
-    video = b"\x00\x00\x00\x18ftypmp42" + bytes(256)
+    video = (Path(__file__).parent / "tests/fixtures/sample.mp4").read_bytes()
     assert http.post(upload, files={"file": ("v.mp4", video)}).status_code == 403
     assert http.post(upload, headers=token, files={"file": ("v.mp4", video)}).is_success
     http.post(upload, headers=token, files={"file": ("v.mp4", video + b"retry")}).raise_for_status()
@@ -74,6 +81,7 @@ def test_node_upload_download_and_persistent_callbacks(api, monkeypatch):
     assert notifications == [(callback, state) for state in (queued, running, done)]
     with db(True) as c:
         c.execute("UPDATE seedance_tasks SET updated=updated-86401 WHERE id=?", (task_id,))
+    monkeypatch.setenv("HUB_VIDEO_RETENTION_DAYS","1")
     seedance.maintain_tasks()
     assert http.get(media.path).status_code == 404
     assert not seedance.video_path(task_id).exists()
@@ -81,9 +89,9 @@ def test_node_upload_download_and_persistent_callbacks(api, monkeypatch):
 
 def test_images_errors_listing_and_cancel(api):
     http, admin, client, (node, _) = api
-    auth = credentials(client)
+    auth = client
     assert http.get(TASKS, headers=admin).status_code == 401
-    assert http.get(TASKS, headers=client).status_code == 401
+    assert http.get(TASKS, headers={"X-API-Key":client["Authorization"].split()[1]}).status_code == 401
     data = io.BytesIO()
     Image.new("RGB", (128, 128)).save(data, format="PNG")
     url = "data:image/png;base64," + base64.b64encode(data.getvalue()).decode()
@@ -117,14 +125,14 @@ def test_expiry_stops_dispatch_and_json_survives_callback_retries(api, monkeypat
     http, _, client, (node, _) = api
     attempts = []
 
-    def deliver(url, body):
+    def deliver(url, body, **kwargs):
         status = json.loads(body)["status"]
         attempts.append(status)
         if status == "expired" and attempts.count(status) == 1:
             raise TimeoutError()
 
     monkeypatch.setattr(seedance, "request_url", deliver)
-    auth = credentials(client)
+    auth = client
     task_id = create(http, auth, callback_url="https://receiver.example/events")
     with db(True) as c:
         c.execute("UPDATE seedance_tasks SET created=created-expires_after-1 WHERE id=?", (task_id,))

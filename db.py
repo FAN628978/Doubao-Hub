@@ -60,7 +60,6 @@ def init():
           UNIQUE(role,name));
         CREATE TABLE IF NOT EXISTS dispatch_settings(id INTEGER PRIMARY KEY CHECK(id=1),auto_dispatch INTEGER NOT NULL);
         INSERT OR IGNORE INTO dispatch_settings VALUES(1,1);
-        CREATE TABLE IF NOT EXISTS callback_routes(node TEXT PRIMARY KEY, url TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS nodes(id TEXT PRIMARY KEY,instance TEXT DEFAULT '',name TEXT DEFAULT '',
           seen INTEGER DEFAULT 0,paused INTEGER DEFAULT 0,capacity INTEGER DEFAULT 0,busy INTEGER DEFAULT 0,
           accepting INTEGER DEFAULT 0,accounts TEXT DEFAULT '[]',last_claim REAL DEFAULT 0);
@@ -107,7 +106,10 @@ def init():
           WHERE state IN ('pending','running');
         CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY,t INTEGER,category TEXT,subject TEXT,message TEXT);
         """)
+    with db() as c:
+        c.executescript((Path(__file__).parent / "migrations/002_platform.sql").read_text())
     with db(True) as c:
+        c.execute("INSERT OR IGNORE INTO platform_settings VALUES('callback_master',?)", (secrets.token_hex(32),))
         c.execute("""INSERT INTO billing_accounts(key_hash,name,created,balance)
                      SELECT k.hash,k.name,k.created,0 FROM keys k WHERE k.role='client'
                      AND NOT EXISTS (SELECT 1 FROM billing_accounts a WHERE a.key_hash=k.hash)""")
@@ -138,10 +140,11 @@ def init():
                       WHERE category='状态' AND message='downloaded / delivered' GROUP BY subject) first_delivery
                 WHERE jobs.id=first_delivery.subject AND jobs.video_delivered=1""")
             c.execute("CREATE INDEX delivered_video_dates ON jobs(video_delivered_at,id) WHERE video_delivered_at IS NOT NULL")
-        # Adopt the old deployment's first allowed H3 origin once. Future edits live in SQLite.
-        legacy_url = os.getenv("HUB_PUSH_ORIGINS","").split(",")[0].strip().rstrip("/")
-        c.execute("INSERT OR IGNORE INTO callback_routes(node,url) VALUES('',?)",(legacy_url,))
-
+        # Rebind never-started Seedance uploads to the worker result endpoint.
+        c.execute("""UPDATE jobs SET fields=json_set(fields,'$.result_push_url',
+                     replace(json_extract(fields,'$.result_push_url'),'/api/v1/doubao-results/','/worker/results/'))
+                     WHERE phase IN ('waiting','offered') AND id IN (SELECT job FROM seedance_tasks)
+                     AND json_extract(fields,'$.result_push_url') LIKE '%/api/v1/doubao-results/%'""")
 
 
 def insert_job(c, jid, idem, fp, data, files):
