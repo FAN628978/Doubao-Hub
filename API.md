@@ -129,7 +129,7 @@ def verify(headers, raw_body, secret):
     return hmac.compare_digest(expected, headers["X-Hub-Signature"])
 ```
 
-Hub 验证并保存 MP4 后才发布 succeeded，响应包含实际探测到的时长、比例和音轨信息。持有 `content.video_url` 可在成功后 24 小时内直接下载。之后可凭原密钥访问 `GET /platform/v1/tasks/{id}/video`，直到文件按保留策略移除。轮询和下载与 Webhook 投递独立。可以在 `HUB_SEEDANCE_ALLOWED_ORIGINS` 中逐项配置允许的内网素材和回调源。外部素材 GET 的每次重定向都会重新校验地址，回调 POST 禁止重定向。
+Hub 将节点回传的文件原样归档，保存成功后发布 succeeded。新归档任务的响应使用建单时的时长和比例；如果指定了分辨率或生成音轨，也返回对应的任务参数。持有 `content.video_url` 可在成功后 24 小时内直接下载。之后可凭原密钥访问 `GET /platform/v1/tasks/{id}/video`，直到文件按保留策略移除。轮询和下载与 Webhook 投递独立。可以在 `HUB_SEEDANCE_ALLOWED_ORIGINS` 中逐项配置允许的内网素材和回调源。外部素材 GET 的每次重定向都会重新校验地址，回调 POST 禁止重定向。
 
 协议参考见[方舟创建任务](https://docs.volcengine.com/docs/ark/create-video-generation-task-api)、[查询任务](https://docs.volcengine.com/docs/ark/get-video-generation-task-api)、[分页查询](https://docs.volcengine.com/docs/ark/list-video-generation-tasks-api)和[取消或删除](https://docs.volcengine.com/docs/ark/cancel-or-delete-video-generation-tasks-api)。
 
@@ -223,7 +223,7 @@ Windows Agent 对接顺序如下。下面的控制与上传路径供 Worker 使�
 | `GET /admin/platform/tasks/{id}/video` | 从本地归档或 S3 流式读取 MP4。尚未归档或已清理返回 404，存储暂不可用返回 503 |
 | `POST /admin/platform/tasks/{id}/playback-token` | 返回 `url` 和 Unix 秒数 `expires_at`。默认签发视频播放链接，有效期 600 秒 |
 
-详情的 `request` 是用户提交值，大段 Base64 以折叠标记代替。`defaults` 保存建单时采用的默认值，`prompt_parameters` 保存从提示词后缀解析的选项，`requirements` 是调度要求。`worker_parameters` 为 Hub 保存的节点任务字段，结合 `worker_bound` 判断是否已有节点执行记录。`result` 来自归档时对成品的探测。历史记录缺少的字段返回 `null` 或空集合。原始请求视图和导出均对凭据、外部 URL 的路径与查询参数脱敏。
+详情的 `request` 是用户提交值，大段 Base64 以折叠标记代替。`defaults` 保存建单时采用的默认值，`prompt_parameters` 保存从提示词后缀解析的选项，`requirements` 是调度要求。`worker_parameters` 为 Hub 保存的节点任务字段，结合 `worker_bound` 判断是否已有节点执行记录。新归档的 `result` 为空对象，旧归档保留已有的成品探测值。历史记录缺少的字段返回 `null` 或空集合。原始请求视图和导出均对凭据、外部 URL 的路径与查询参数脱敏。
 
 `archive.state` 可为 `available`（可读）、`pending`（等待回传）、`unarchived`（已结束但未归档）、`archive_failed`（最近归档尝试失败且尚无可读归档）、`removed`（已清理）、`missing`（文件缺失）、`incomplete`（大小不符）、`unavailable`（存储暂不可读）或 `unrecorded`（无归档记录）。执行记录中的 `elapsed_seconds` 为距提交时间的秒数，`since_previous_seconds` 为与上一条记录的间隔。
 

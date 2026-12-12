@@ -283,18 +283,18 @@ def test_s3_roundtrip_with_sdk(api,monkeypatch):
         assert result_storage.s3().list_objects_v2(Bucket="video-archive")["KeyCount"]==0
 
 
-def test_file_validation_and_output_contract(api):
+def test_result_upload_without_video_validation(api, monkeypatch):
     http, _, client, (node,_) = api
     tid = create(http,client,ratio="9:16")
     _, fields = bind(http,node)
     path = urlsplit(fields["result_push_url"]).path
     headers = {"X-Hub-Result-Token":fields["result_push_token"]}
-    assert http.post(path,headers=headers,files={"file":("video.mp4",b"invalid")}).status_code == 400
-    assert http.get(TASKS+"/"+tid,headers=client).json()["status"] == "running"
-    assert http.post(path,headers=headers,files={"file":("video.mp4",SAMPLE)}).status_code == 400
-    failed = http.get(TASKS+"/"+tid,headers=client).json()
-    assert failed["status"]=="failed" and failed["error"]["code"]=="OutputParameterMismatch"
-    assert http.get("/platform/v1/tasks/"+tid+"/video",headers=client).status_code == 404
+    monkeypatch.setenv("PATH", "")
+    data = b"unprobed worker output"
+    http.post(path, headers=headers, files={"file": ("video.mp4", data)}).raise_for_status()
+    done = http.get(TASKS+"/"+tid, headers=client).json()
+    assert done["status"] == "succeeded" and done["ratio"] == "9:16"
+    assert http.get("/platform/v1/tasks/"+tid+"/video", headers=client).content == data
 
 
 def test_worker_request_and_private_media(api):

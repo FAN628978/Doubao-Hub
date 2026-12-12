@@ -1,10 +1,7 @@
 """Persist completed media and serve it through the same signed Hub URL."""
-import json
-import math
 import os
 import subprocess
 
-from fastapi import HTTPException
 from fastapi.responses import StreamingResponse
 
 
@@ -46,30 +43,6 @@ def download(key, headers):
 
     return StreamingResponse(chunks(), media_type="video/mp4",
                              headers={**headers, "Content-Length":str(obj["ContentLength"])})
-
-
-def probe(path):
-    try:
-        result = subprocess.run(["ffprobe", "-v","error","-protocol_whitelist","file","-f","mov",
-            "-enable_drefs","0","-show_entries","stream=codec_type,width,height:format=duration",
-            "-of","json", str(path)], capture_output=True, timeout=30)
-        info = json.loads(result.stdout)
-        video = next(s for s in info["streams"] if s["codec_type"] == "video")
-        duration = float(info["format"]["duration"])
-        if result.returncode or not math.isfinite(duration) or duration <= 0 or min(video["width"], video["height"]) <= 0:
-            raise ValueError()
-    except FileNotFoundError:
-        raise HTTPException(503, "结果验证需要安装 ffprobe")
-    except (KeyError, ValueError, StopIteration, subprocess.TimeoutExpired):
-        raise HTTPException(400, "回传文件没有有效的视频轨道或时长")
-    width, height = video["width"], video["height"]
-    divisor = math.gcd(width, height)
-    meta = {"width":width, "height":height, "duration_seconds":duration,
-            "duration":max(1, round(duration)), "ratio":f"{width//divisor}:{height//divisor}",
-            "generate_audio":any(s["codec_type"] == "audio" for s in info["streams"])}
-    if min(width, height) in (480, 720, 1080):
-        meta["resolution"] = f"{min(width, height)}p"
-    return meta
 
 
 def thumbnail(path):

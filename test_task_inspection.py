@@ -78,12 +78,12 @@ def test_local_playback_lifecycle(api, monkeypatch):
     assert http.get(path, headers=admin).json()["archive"]["state"] == "pending"
     assert http.get(path + "/video", headers=admin).status_code == 404
     job, fields = bind(http, node)
-    assert upload(http, fields, b"bad").status_code == 400
+    assert upload(http, fields, b"").status_code == 400
     assert http.get(path, headers=admin).json()["archive"]["state"] == "archive_failed"
     upload(http, fields).raise_for_status()
     detail = http.get(path, headers=admin).json()
     assert detail["archive"] == {"state":"available", "bytes":len(SAMPLE), "storage":"local"}
-    assert detail["completed_at"] and detail["delivered_at"] and detail["result"]["width"] > 0
+    assert detail["completed_at"] and detail["delivered_at"] and detail["result"] == {}
     assert http.get("/admin/state", headers=admin).json()["jobs"][0]["can_play"]
     day = datetime.fromtimestamp(detail["delivered_at"], REPORT_TIMEZONE).date()
     assert http.get("/admin/video-durations", params={"day":day}, headers=admin).json()["rows"][0]["can_play"]

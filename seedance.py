@@ -351,7 +351,8 @@ def create(body: Creation, owner: int = Depends(caller),
     return {"id": task_id}
 
 
-TASK_SELECT = """SELECT t.*, v.metadata AS video_metadata, j.duration, json_extract(j.fields,'$.ratio') AS ratio
+TASK_SELECT = """SELECT t.*, v.metadata AS video_metadata, j.duration, json_extract(j.fields,'$.ratio') AS ratio,
+                 json_extract(j.fields,'$.resolution') AS resolution, json_extract(j.fields,'$.generate_audio') AS generate_audio
                  FROM seedance_tasks t JOIN jobs j ON j.id=t.job LEFT JOIN video_results v ON v.task=t.id"""
 
 
@@ -365,6 +366,10 @@ def snapshot(row):
         result["output_format"] = "mp4"
         result.update(duration=row["duration"], ratio=row["ratio"], content={"video_url":
                       f"{row['base']}/platform/v1/media/{row['id']}/{row['download_key']}.mp4"})
+        if row["resolution"] is not None:
+            result["resolution"] = row["resolution"]
+        if row["generate_audio"] is not None:
+            result["generate_audio"] = bool(row["generate_audio"])
         if row["video_metadata"]:
             result.update({k: v for k, v in json.loads(row["video_metadata"]).items()
                            if k not in ("width", "height", "duration_seconds")})
@@ -505,15 +510,13 @@ def save_video(source, task_id, number, token):
     tmp = None
     try:
         with db(True) as c:
-            event(c, "回传", "job_" + number, "收到视频文件，开始校验")
+            event(c, "回传", "job_" + number, "收到视频文件，开始归档")
         path.parent.mkdir(exist_ok=True, mode=0o700)
         with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as dest:
             tmp = Path(dest.name)
             size = 0
             checksum = hashlib.sha256()
             while chunk := source.read(1024 * 1024):
-                if size == 0 and chunk[4:8] != b"ftyp":
-                    raise HTTPException(400, "需要 MP4 视频")
                 size += len(chunk)
                 if size > MAX_VIDEO:
                     raise HTTPException(413, "视频超出大小限制")
@@ -523,28 +526,12 @@ def save_video(source, task_id, number, token):
                 raise HTTPException(400, "空视频")
             dest.flush()
             os.fsync(dest.fileno())
-        metadata = result_storage.probe(tmp)
-        with db(True) as c:
+        with db() as c:
             row = upload_task(c, number, token)
             if row["status"] == "succeeded":
                 return
             if row["status"] not in ACTIVE:
                 raise HTTPException(409, "任务已结束")
-            jid = "job_" + number
-            needs = model_catalog.requirements(c, jid) or {}
-            mismatch = [k for k in ("generate_audio", "resolution", "duration")
-                        if k in needs and metadata.get(k) != needs[k]]
-            if needs.get("ratio") not in (None, "adaptive"):
-                w, h = map(int, metadata["ratio"].split(":"))
-                rw, rh = map(int, needs["ratio"].split(":"))
-                if abs((w/h)/(rw/rh)-1) > 0.04:
-                    mismatch.append("ratio")
-            if mismatch:
-                message = "回传视频与任务参数不一致 " + ", ".join(mismatch)
-                record_failure(c, jid, "OutputParameterMismatch", message)
-                c.execute("UPDATE jobs SET settled=1,status='failed' WHERE id=?", (jid,))
-        if mismatch:
-            raise HTTPException(400, message)
         backend = os.getenv("HUB_VIDEO_STORAGE", "local")
         key = None
         if backend == "s3":
@@ -563,8 +550,8 @@ def save_video(source, task_id, number, token):
                 raise HTTPException(409, "任务已结束")
             if backend == "local":
                 tmp.replace(path)
-            c.execute("INSERT INTO video_results VALUES(?,?,?,?,?,?)",
-                      (task_id, backend, key, json.dumps(metadata), size, checksum.hexdigest()))
+            c.execute("INSERT INTO video_results VALUES(?,?,?,'{}',?,?)",
+                      (task_id, backend, key, size, checksum.hexdigest()))
             if backend == "s3" and thumbnail:
                 c.execute("INSERT OR REPLACE INTO video_thumbnails VALUES(?,?)", (task_id, thumbnail))
             c.execute("DELETE FROM pending_objects WHERE object_key=?", (key,))
@@ -572,7 +559,7 @@ def save_video(source, task_id, number, token):
             transition(c, jid, "succeeded")
             c.execute("""UPDATE jobs SET status='downloaded',delivery='delivered',settled=1,
                          video_delivered=1,video_delivered_at=? WHERE id=?""",(int(time.time()),jid))
-            event(c, "归档", jid, "已保存并校验视频（" + backend + "）")
+            event(c, "归档", jid, "已保存视频（" + backend + "）")
             event(c,"状态",jid,"downloaded / delivered")
     except Exception as exc:
         reason = exc.detail if isinstance(exc, HTTPException) else "归档存储写入失败"
